@@ -22,6 +22,7 @@
 (require 'magent-config)
 (require 'magent-json)
 (require 'magent-protocol)
+(require 'magent-redaction)
 (require 'magent-ledger)
 (require 'magent-agent-job)
 
@@ -1718,6 +1719,92 @@ records that an image was attached, but the model request must not fail."
           :result (if (stringp output)
                       output
                     (format "%s" output)))))
+
+(defun magent-session-continuation-turns (session)
+  "Return SESSION's latest interrupted conversational work, oldest turn first.
+Ordinary turns and explicit continuation turns can be continued.  Later
+queued work and control entries do not supersede work that actually ran."
+  (let* ((thread (magent-session-thread-ledger session))
+         (turns (reverse (magent-thread-turns thread)))
+         (latest
+          (cl-find-if
+           (lambda (turn)
+             (let ((metadata (magent-thread-turn-metadata turn)))
+               (and (not (memq (magent-thread-turn-status turn) '(queued dropped)))
+                    (not (magent-session--metadata-value metadata :workflow-control))
+                    (not (magent-session--metadata-value metadata :compaction)))))
+           turns)))
+    (when (and latest (eq (magent-thread-turn-status latest) 'interrupted))
+      (let ((wanted (magent-thread-turn-id latest)) chain)
+        ;; Follow persisted links toward earlier turns.  Walking the ordered
+        ;; prefix makes corrupt cycles and forward references impossible.
+        (dolist (turn (memq latest turns))
+          (when (equal (magent-thread-turn-id turn) wanted)
+            (let* ((metadata (magent-thread-turn-metadata turn))
+                   (action (magent-session--metadata-value metadata :action)))
+              (unless (or (null action) (equal action "continue"))
+                (user-error "Interrupted Action %s requires a new invocation" action))
+              (push turn chain)
+              (setq wanted
+                    (when (equal action "continue")
+                      (magent-session--metadata-value metadata :continued-from))))))
+        chain))))
+
+(defun magent-session--continuation-job-id (item)
+  "Return the child job ID referenced by an earlier ledger ITEM."
+  (pcase (magent-thread-item-name item)
+    ("spawn_agent"
+     (when (stringp (magent-thread-item-output item))
+       (let* ((json (condition-case nil
+                        (json-parse-string (magent-thread-item-output item)
+                                           :object-type 'hash-table)
+                      (json-parse-error nil)))
+              (job (and (hash-table-p json) (gethash "job" json))))
+         (and (hash-table-p job) (gethash "id" job)))))
+    ("send_agent_message"
+     (plist-get (magent-thread-tool-input-plist (magent-thread-item-input item))
+                :job_id))))
+
+(defun magent-session-continuation-summary (session turns)
+  "Describe recorded tool outcomes and associated child jobs for TURNS."
+  (let ((turn-ids (mapcar #'magent-thread-turn-id turns)) ids tools jobs)
+    (dolist (turn turns)
+      (dolist (item (magent-thread-turn-items turn))
+        (when (eq (magent-thread-item-type item) 'tool)
+          (when-let* ((id (magent-session--continuation-job-id item)))
+            (push id ids))
+          (let* ((args (magent-thread-tool-input-plist (magent-thread-item-input item)))
+                 (detail (or (plist-get args :path) (plist-get args :command))))
+            (push (format "- %s (%s)%s: %s"
+                          (magent-thread-item-name item)
+                          (or (magent-thread-item-call-id item)
+                              (magent-thread-item-id item))
+                          (if (stringp detail)
+                              (format " [%s]"
+                                      (truncate-string-to-width
+                                       (replace-regexp-in-string
+                                        "[[:space:]]+" " "
+                                        (magent-redaction-string detail t))
+                                       100 nil nil "..."))
+                            "")
+                          (if (eq (magent-thread-item-status item) 'completed)
+                              "completed"
+                            "verify outcome"))
+                  tools)))))
+    (dolist (job (magent-session-agent-jobs session))
+      (when (or (member (magent-agent-job-id job) ids)
+                (member (alist-get 'parent-turn-id (magent-agent-job-metadata job))
+                        turn-ids))
+        (push (format "- %s: %s" (magent-agent-job-id job)
+                      (magent-agent-job-status job))
+              jobs)))
+    (format "Recorded tool calls:\n%s\n\nChild jobs:\n%s"
+            (if tools (string-join (nreverse tools) "\n") "None recorded.")
+            (if jobs (string-join jobs "\n") "None recorded."))))
+
+(defun magent-session-continuation-request (turn)
+  "Return the saved user request for the interrupted TURN."
+  (magent-session--content-to-string (magent-session--turn-user-content turn)))
 
 (defun magent-session--turn-include-p (turn current-turn-id)
   "Return non-nil when TURN should be included in prompt generation."

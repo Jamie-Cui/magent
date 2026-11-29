@@ -24,8 +24,10 @@
 (require 'magent-config)
 (require 'magent-agent-job)
 (require 'magent-agent-registry)
+(require 'magent-json)
 (require 'magent-lifecycle-events)
 (require 'magent-permission)
+(require 'magent-prompt)
 (require 'magent-protocol)
 (require 'magent-runtime)
 (require 'magent-session)
@@ -248,18 +250,30 @@ included in the result header.  PAGE-MAX-CHARACTERS defaults to the fixed
               (concat header
                       (buffer-substring-no-properties begin end)))))))))
 
-(defun magent-tools--buffer-revision (&optional buffer)
+(defun magent-tools-buffer-revision (&optional buffer)
   "Return a SHA-256 revision for the widened contents of BUFFER."
   (with-current-buffer (or buffer (current-buffer))
     (save-restriction
       (widen)
       (secure-hash 'sha256 (current-buffer) (point-min) (point-max)))))
 
+(defun magent-tools--edit-target ()
+  "Return the explicit target carried by the current request."
+  (and magent-tools--request-context
+       (magent-request-context-edit-target magent-tools--request-context)))
+
+(defun magent-tools--assert-edit-target-file (path)
+  "Require PATH to belong to the explicit edit target, if present."
+  (when-let* ((target (magent-tools--edit-target)))
+    (unless (equal path (magent-edit-target-file target))
+      (error "Error wrong_edit_target: %s is outside the selected edit target"
+             path))))
+
 (defun magent-tools--file-revision (path)
   "Return the decoded-content SHA-256 revision for file PATH."
   (with-temp-buffer
     (insert-file-contents path)
-    (magent-tools--buffer-revision)))
+    (magent-tools-buffer-revision)))
 
 (defun magent-tools--assert-file-revision (path expected-revision)
   "Require PATH to match EXPECTED-REVISION or the sentinel \"absent\"."
@@ -295,7 +309,7 @@ LINE-COUNT defaults to `magent-tools--read-file-default-line-count'."
           (if (equal source "disk")
               (with-temp-buffer
                 (insert-file-contents path)
-                (let ((revision (magent-tools--buffer-revision)))
+                (let ((revision (magent-tools-buffer-revision)))
                   (magent-tools--complete
                    callback
                    (magent-tools--buffer-page
@@ -307,7 +321,7 @@ LINE-COUNT defaults to `magent-tools--read-file-default-line-count'."
               (error "Error buffer_not_found: no live buffer is visiting %s"
                      path))
             (with-current-buffer buffer
-              (let* ((revision (magent-tools--buffer-revision))
+              (let* ((revision (magent-tools-buffer-revision))
                      (metadata
                       (format
                        "source=live-buffer; buffer=%S; modified=%s; narrowed=%s; revision=%s"
@@ -347,6 +361,46 @@ stale buffer from disk without running revert hooks or reinitializing modes."
                  path (buffer-name buffer)))))
     buffer))
 
+(defun magent-tools-save-file-buffer (buffer path &optional expected-revision)
+  "Save BUFFER visiting canonical PATH and return PATH.
+If EXPECTED-REVISION is supplied, require the live text to match it."
+  (unless (buffer-live-p buffer)
+    (error "Error buffer_not_found: no live buffer is visiting %s" path))
+  (with-current-buffer buffer
+    (unless (and buffer-file-name (equal (file-truename buffer-file-name) path))
+      (error "Error buffer_conflict: the buffer no longer visits %s" path))
+    (when (and expected-revision
+               (not (equal expected-revision (magent-tools-buffer-revision))))
+      (error "Error stale_revision: live buffer changed before saving %s" path))
+    (when (buffer-modified-p)
+      (unless (verify-visited-file-modtime buffer)
+        (error "Error disk_conflict: %s changed since the buffer visited it" path))
+      (let ((file-precious-flag t))
+        (save-buffer))
+      (unless (and buffer-file-name
+                   (equal (file-truename buffer-file-name) path)
+                   (not (buffer-modified-p)))
+        (error "Error buffer_conflict: save did not leave a clean buffer for %s"
+               path))))
+  path)
+
+(defun magent-tools--save-file-buffer (callback path expected-revision)
+  "Save a visiting buffer at PATH with EXPECTED-REVISION and call CALLBACK."
+  (condition-case err
+      (let ((path (magent-tools--resolve-path path)))
+        (magent-tools--assert-edit-target-file path)
+        (unless (and (stringp expected-revision)
+                     (not (string-empty-p expected-revision)))
+          (error "Invalid input: expected_revision must be a live buffer revision"))
+        (magent-tools-save-file-buffer
+         (find-buffer-visiting path) path expected-revision)
+        (let ((revision (magent-tools--file-revision path)))
+          (magent-tools--complete
+           callback (format "Saved %s. Read from disk before editing. Revision: %s"
+                            path revision)
+           nil (list :source "disk" :revision revision))))
+    (error (magent-tools--fail callback (error-message-string err)))))
+
 (defun magent-tools--atomic-write-string (path content &optional coding-system)
   "Atomically replace PATH with CONTENT using CODING-SYSTEM when non-nil."
   (let* ((directory (file-name-directory path))
@@ -369,12 +423,15 @@ stale buffer from disk without running revert hooks or reinitializing modes."
       (when (and temporary-file (file-exists-p temporary-file))
         (delete-file temporary-file)))))
 
-(defun magent-tools--replace-unique-buffer-text (path old-text new-text)
+(defun magent-tools--replace-unique-buffer-text
+    (path old-text new-text &optional within-restriction)
   "Replace the unique OLD-TEXT with NEW-TEXT in the current buffer.
-Signal a descriptive error mentioning PATH when the match is not unique."
+Signal a descriptive error mentioning PATH when the match is not unique.
+With WITHIN-RESTRICTION, search only the accessible text."
   (save-restriction
-    (widen)
-    (let ((count 0))
+    (unless within-restriction (widen))
+    (let ((case-fold-search nil)
+          (count 0))
       (save-excursion
         (goto-char (point-min))
         (while (search-forward old-text nil t)
@@ -401,6 +458,7 @@ CALLBACK is called with success message or error."
         (unless (stringp content)
           (error "Missing required argument 'content' (got %S)" content))
         (let ((path (magent-tools--resolve-path path)))
+          (magent-tools--assert-edit-target-file path)
           (magent-tools--assert-file-revision path expected-revision)
           (let ((dir (file-name-directory path)))
             (when (and dir (not (file-exists-p dir)))
@@ -805,6 +863,7 @@ CALLBACK is called with success message or error."
         (unless (stringp new-text)
           (error "Invalid input: new_text must be a string"))
         (let ((path (magent-tools--resolve-path path)))
+          (magent-tools--assert-edit-target-file path)
           (magent-tools--assert-file-revision path expected-revision)
           (if-let* ((buffer (magent-tools--clean-visiting-buffer path t)))
               (with-current-buffer buffer
@@ -827,6 +886,42 @@ CALLBACK is called with success message or error."
      (magent-tools--fail
       callback (format "Error editing file: %s"
                        (error-message-string err))))))
+
+(defun magent-tools--edit-buffer (callback old-text new-text expected-revision)
+  "Replace OLD-TEXT with NEW-TEXT in this request's selected live buffer.
+Require EXPECTED-REVISION to match before editing and report via CALLBACK."
+  (condition-case err
+      (let* ((target (magent-tools--edit-target))
+             (buffer (and target (magent-edit-target-buffer target))))
+        (unless (and buffer (buffer-live-p buffer))
+          (error "Error buffer_not_found: no live buffer was selected for editing"))
+        (unless (and (stringp old-text) (stringp new-text))
+          (error "Invalid input: old_text and new_text must be strings"))
+        (with-current-buffer buffer
+          (when (or buffer-file-name
+                    (buffer-file-name (or (buffer-base-buffer) buffer)))
+            (error "Error wrong_edit_target: the buffer now visits a file"))
+          (unless (equal expected-revision (magent-tools-buffer-revision))
+            (error "Error stale_revision: selected buffer changed before editing"))
+          (save-excursion
+            (save-restriction
+              (widen)
+              (narrow-to-region (magent-edit-target-begin target)
+                                (magent-edit-target-end target))
+              (atomic-change-group
+                (cond
+                 ((not (string-empty-p old-text))
+                  (magent-tools--replace-unique-buffer-text
+                   (buffer-name buffer) old-text new-text t))
+                 ((= (point-min) (point-max))
+                  (insert new-text))
+                 (t (error "Invalid input: empty old_text requires an empty target"))))
+              (setf (magent-edit-target-end target) (point-max))))
+          (let ((revision (magent-tools-buffer-revision)))
+            (magent-tools--complete
+             callback (format "Edited the selected buffer. Revision: %s" revision)
+             nil (list :source "live-buffer" :revision revision)))))
+    (error (magent-tools--fail callback (error-message-string err)))))
 
 (defconst magent-tools--emacs-eval-result-marker
   "\n__MAGENT_EVAL_RESULT__"
@@ -1620,6 +1715,9 @@ parent and child instead of flattening them to one decision per tool."
       (parent-request-id
        . ,(and parent-context
                (magent-request-context-id parent-context)))
+      (parent-turn-id
+       . ,(and parent-context
+               (magent-request-context-turn-id parent-context)))
       (agent-depth . ,(magent-tools--agent-depth child-context))
       (child-session-id . ,(magent-session-get-id child-session))
       (ui-visibility
@@ -1688,6 +1786,13 @@ When INCLUDE-PROMPT is non-nil, include a prompt preview."
     ,@(cl-loop for key in '(executor backend model)
                for value = (alist-get key (magent-agent-job-metadata job))
                when value collect (cons key value))
+    ,@(when-let* (((eq (magent-agent-job-status job) 'completed))
+                 (metadata (magent-agent-job-metadata job))
+                 (proposal (alist-get 'codex-edit-proposal metadata)))
+        `((edit_proposal
+           . ((path . ,(alist-get 'path proposal))
+              (status . ,(if (eq (alist-get 'codex-edit-applied metadata) t)
+                             "applied" "ready"))))))
     ,@(when include-prompt
         `((prompt_preview
            . ,(when-let* ((prompt (magent-agent-job-prompt job)))
@@ -1728,6 +1833,37 @@ When IDS is nil, return all jobs in chronological creation order."
               ids)
     (reverse (magent-session-agent-jobs session))))
 
+(defun magent-tools--codex-edit-base (target directory parent-context)
+  "Capture the disk revision of TARGET in DIRECTORY for PARENT-CONTEXT."
+  (unless (and (stringp target) (not (string-blank-p target))
+               (not (file-name-absolute-p target)))
+    (user-error "A Codex edit target must be a project-relative path"))
+  (let* ((file (magent-tools-canonical-resource-path target directory))
+         (permission (and parent-context
+                          (magent-request-context-permission-profile parent-context))))
+    (unless (file-in-directory-p file directory)
+      (user-error "The Codex edit target is outside the project"))
+    (unless (and (memq 'read magent-enable-tools)
+                 (eq (plist-get
+                      (magent-permission-effective-decision
+                       (magent-permission-resolve permission 'read file directory)
+                       nil
+                       (magent-permission-session-override
+                        'read (magent-tools--parent-session)))
+                      :decision)
+                     'allow))
+      (user-error "The Codex edit target requires read access in the parent session"))
+    (unless (file-regular-p file)
+      (user-error "The Codex edit target must be an existing regular file"))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (goto-char (point-min))
+      (when (search-forward (string 0) nil t)
+        (user-error "The Codex edit target must be a text file"))
+      `((file . ,file)
+        (path . ,(file-relative-name file directory))
+        (revision . ,(magent-tools-buffer-revision))))))
+
 (defun magent-tools--codex-job-turn
     (job agent prompt parent-context parent-scope on-session on-complete)
   "Run JOB's Codex turn in its original project and return its canceller."
@@ -1741,6 +1877,7 @@ When IDS is nil, return all jobs in chronological creation order."
                          (file-name-as-directory (file-truename root))))
          (saved-directory (alist-get 'project-root metadata))
          (thread-id (alist-get 'codex-thread-id metadata))
+         (edit-target (alist-get 'codex-edit-target metadata))
          (model (if (assq 'codex-model-selection metadata)
                     (alist-get 'codex-model-selection metadata)
                   (let ((value (magent-agent-info-model agent)))
@@ -1752,22 +1889,45 @@ When IDS is nil, return all jobs in chronological creation order."
       (user-error "Start Codex from a Magent project session"))
     (when (and saved-directory (not (equal directory saved-directory)))
       (user-error "Codex job belongs to a different project: %s" saved-directory))
-    (setf (magent-agent-job-metadata job)
-          `((executor . "codex")
-            (project-root . ,directory)
-            (codex-thread-id . ,thread-id)
-            (codex-model-selection . ,model)
-            (codex-effort . ,effort)
-            (model . ,(alist-get 'model metadata))))
-    (require 'magent-codex)
-    (magent-codex-run-turn
-     directory thread-id model prompt
-     :effort effort
-     :approval-provider
-     (and parent-context
-          (magent-request-context-approval-provider parent-context))
-     :audit-context (magent-request-context-audit-snapshot parent-context)
-     :on-session on-session :on-complete on-complete)))
+    (let* ((base (and edit-target
+                      (magent-tools--codex-edit-base
+                       edit-target directory parent-context)))
+           (path (alist-get 'path base))
+           (previous-base (alist-get 'codex-edit-base metadata)))
+      (when (and previous-base
+                 (not (equal (alist-get 'file base) (alist-get 'file previous-base))))
+        (user-error "The Codex edit target now resolves to a different file"))
+      (setf (magent-agent-job-metadata job)
+            `((executor . "codex")
+              (project-root . ,directory)
+              (codex-thread-id . ,thread-id)
+              (codex-model-selection . ,model)
+              (codex-effort . ,effort)
+              (parent-turn-id . ,(and parent-context
+                                     (magent-request-context-turn-id parent-context)))
+              (model . ,(alist-get 'model metadata))
+              ,@(when base
+                  `((codex-edit-target . ,path) (codex-edit-base . ,base)))))
+      (require 'magent-codex)
+      (magent-codex-run-turn
+       directory thread-id model
+       (if path
+           (concat (magent-prompt-render
+                    "internal/codex-edit-proposal.org"
+                    `((path . ,(magent-json-encode path))))
+                   "\n\n" prompt)
+         prompt)
+       :effort effort
+       :proposal-path path
+       :on-session on-session
+       :on-complete
+       (if path
+           (lambda (status result)
+             (if (eq status 'completed)
+                 (funcall on-complete status
+                          (format "Codex proposed an edit for %s" path) result)
+               (funcall on-complete status result)))
+         on-complete)))))
 
 (defun magent-tools--agent-job-start
     (job agent prompt child-session parent-context parent-session)
@@ -1849,9 +2009,13 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
                    (cons '(executor . "magent")
                          (magent-tools--agent-inheritance-metadata
                           parent-context child-request-context agent child-session)))))
-         (finish (status text)
+         (finish (status text &optional proposal)
            (when (active-p)
              (setf (plist-get runtime :cancel) nil)
+             (when proposal
+               (let ((metadata (magent-agent-job-metadata job)))
+                 (setf (alist-get 'codex-edit-proposal metadata) proposal
+                       (magent-agent-job-metadata job) metadata)))
              (if child-session
                  (setf (magent-agent-job-transcript job)
                        (magent-tools--agent-job-transcript child-session))
@@ -1913,8 +2077,10 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
         (error
          (finish 'failed (error-message-string err)))))))
 
-(defun magent-tools--spawn-agent (callback agent-name prompt &optional task-name)
-  "Spawn a durable child-agent job using AGENT-NAME and PROMPT."
+(defun magent-tools--spawn-agent
+    (callback agent-name prompt &optional task-name edit-target)
+  "Spawn a child job, optionally requesting one Codex EDIT-TARGET proposal."
+  (when (eq edit-target :null) (setq edit-target nil))
   (let ((agent (magent-agent-registry-get
                 agent-name (magent-tools--parent-scope))))
     (cond
@@ -1927,6 +2093,8 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
      ((and (eq (magent-agent-info-executor agent) 'codex)
            (not magent-codex-enabled))
       (magent-tools--fail callback "Error: the Codex executor is disabled"))
+     ((and edit-target (not (eq (magent-agent-info-executor agent) 'codex)))
+      (magent-tools--fail callback "Error: edit_target requires a Codex child"))
      ((not (and (stringp prompt) (not (string-empty-p prompt))))
       (magent-tools--fail callback "Error: prompt is required"))
      (t
@@ -1943,7 +2111,8 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
                    :agent-name agent-name
                    :task-name task-name
                    :prompt prompt
-                   :metadata nil)))
+                   :metadata (and edit-target
+                                  `((codex-edit-target . ,edit-target))))))
         (magent-session-add-agent-job parent-session job)
         (if depth-error
             (progn
@@ -1986,6 +2155,35 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
           (if (eq (magent-agent-job-status job) 'failed)
               (magent-tools--fail callback output)
             (magent-tools--complete callback output))))))))
+
+(defun magent-tools--apply-agent-edit (callback path job-id)
+  "Apply JOB-ID's pending Codex proposal to PATH through the file edit tool."
+  (condition-case err
+      (let* ((session (magent-tools--parent-session))
+             (job (magent-session-agent-job session job-id))
+             (metadata (and job (magent-agent-job-metadata job)))
+             (base (alist-get 'codex-edit-base metadata))
+             (proposal (alist-get 'codex-edit-proposal metadata))
+             (root (magent-tools--request-project-root))
+             (file (magent-tools--resolve-path path)))
+        (unless (and job (eq (magent-agent-job-status job) 'completed)
+                     proposal (not (eq (alist-get 'codex-edit-applied metadata) t)))
+          (user-error "The child job has no pending edit proposal"))
+        (unless (and root
+                     (equal (file-name-as-directory (file-truename root))
+                            (alist-get 'project-root metadata))
+                     (equal file (alist-get 'file base)))
+          (user-error "The path does not match the child job's edit target"))
+        (magent-tools--edit-file
+         (lambda (result)
+           (when (magent-tool-result-success-p result)
+             (setf (alist-get 'codex-edit-applied metadata) t
+                   (magent-agent-job-metadata job) metadata)
+             (magent-tools--persist-parent-session session))
+           (funcall callback result))
+         file (alist-get 'old_text proposal) (alist-get 'new_text proposal)
+         (alist-get 'revision base)))
+    (error (magent-tools--fail callback (error-message-string err)))))
 
 (defun magent-tools--send-agent-message (callback job-id message)
   "Send follow-up MESSAGE to child-agent JOB-ID."
@@ -2260,6 +2458,37 @@ See `magent-agent-loop-filter-display-args'.")
    :category "magent")
   "Tool definition for `edit_file'.")
 
+(defvar magent-tools--save-file-buffer-tool
+  (gptel-make-tool
+   :name "save_file_buffer"
+   :description "Ask the user for one-time approval to save a file's visiting buffer before editing. Read source=live-buffer to get the required revision. On success, read source=disk before planning or applying any edits to the file."
+   :args (list '(:name "path" :type string
+                 :description "Path visited by the buffer to save")
+               '(:name "expected_revision" :type string
+                 :description "SHA-256 revision returned by read_file with source=live-buffer")
+               magent-tools--reason-arg)
+   :function #'magent-tools--save-file-buffer
+   :async t
+   :confirm t
+   :category "magent")
+  "Tool definition for `save_file_buffer'.")
+
+(defvar magent-tools--edit-buffer-tool
+  (gptel-make-tool
+   :name "edit_buffer"
+   :description "Replace one exact text match within the non-file buffer range selected by the user for this request. Pass the revision of the supplied buffer snapshot or the revision returned by the previous successful edit."
+   :args (list '(:name "old_text" :type string
+                 :description "Exact case-sensitive text within the selected range, or an empty string for an empty target")
+               '(:name "new_text" :type string
+                 :description "Replacement text")
+               '(:name "expected_revision" :type string
+                 :description "SHA-256 revision of the selected buffer")
+               magent-tools--reason-arg)
+   :function #'magent-tools--edit-buffer
+   :async t
+   :category "magent")
+  "Tool definition for `edit_buffer'.")
+
 (defvar magent-tools--grep-tool
   (gptel-make-tool
    :name "grep"
@@ -2401,11 +2630,29 @@ See `magent-agent-loop-filter-display-args'.")
                        :type string
                        :description "Short task name used to identify this child job"
                        :optional t)
+               '(:name "edit_target"
+                       :type string
+                       :description "Existing project-relative text file for a Codex edit proposal. Use apply_agent_edit on the resulting job."
+                       :optional t)
                magent-tools--reason-arg)
    :function #'magent-tools--spawn-agent
    :async t
    :category "magent")
   "Tool definition for `spawn_agent'.")
+
+(defvar magent-tools--apply-agent-edit-tool
+  (gptel-make-tool
+   :name "apply_agent_edit"
+   :description "Apply a completed Codex child's pending edit proposal at the disk revision Magent captured before delegation. Call after wait_agent reports a ready edit_proposal. Review any stale_revision or buffer_conflict before asking Codex for a fresh proposal."
+   :args (list '(:name "path" :type string
+                 :description "Project-relative path from the job's edit_proposal")
+               '(:name "job_id" :type string
+                 :description "Completed Codex child job in the current session")
+               magent-tools--reason-arg)
+   :function #'magent-tools--apply-agent-edit
+   :async t
+   :category "magent")
+  "Tool definition for `apply_agent_edit'.")
 
 (defvar magent-tools--send-agent-message-tool
   (gptel-make-tool
@@ -2560,6 +2807,10 @@ See `magent-agent-loop-filter-display-args'.")
      :permission write :locality tramp-file)
     (:name "edit_file" :tool ,magent-tools--edit-file-tool
      :permission edit :locality tramp-file)
+    (:name "save_file_buffer" :tool ,magent-tools--save-file-buffer-tool
+     :permission edit :approval once-only :locality tramp-file)
+    (:name "edit_buffer" :tool ,magent-tools--edit-buffer-tool
+     :permission edit :locality local)
     (:name "grep" :tool ,magent-tools--grep-tool :permission grep
      :locality project-process)
     (:name "glob" :tool ,magent-tools--glob-tool :permission glob
@@ -2576,6 +2827,8 @@ See `magent-agent-loop-filter-display-args'.")
      :permission emacs_eval_live :approval once-only :locality local)
     (:name "spawn_agent" :tool ,magent-tools--spawn-agent-tool
      :permission agent :locality local)
+    (:name "apply_agent_edit" :tool ,magent-tools--apply-agent-edit-tool
+     :permission edit :locality tramp-file)
     (:name "send_agent_message" :tool ,magent-tools--send-agent-message-tool
      :permission agent :locality local)
     (:name "wait_agent" :tool ,magent-tools--wait-agent-tool

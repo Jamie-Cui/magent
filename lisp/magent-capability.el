@@ -30,6 +30,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'json)
 (require 'subr-x)
 (require 'magent-config)
 (require 'magent-file-loader)
@@ -159,36 +160,15 @@ so each request scope can resolve without rebuilding static registries.")
 (defconst magent-capability--keyword-match-score 1
   "Score contribution for a prompt keyword match.")
 
-(defcustom magent-capability-directories
-  (list (expand-file-name "magent/capabilities" user-emacs-directory))
-  "List of directories to scan for capability files.
-Each directory can contain subdirectories with CAPABILITY.md files."
-  :type '(repeat directory)
-  :group 'magent)
-
-(defcustom magent-capability-file-name "CAPABILITY.md"
-  "Name of the capability definition file."
-  :type 'string
-  :group 'magent)
-
-(defconst magent-capability--frontmatter-keys
+(defconst magent-capability--activation-keys
   '(:name :title :description :family :source :source-name
     :capability-skills :modes :features :files :prompt-keywords
-    :disclosure :risk)
-  "Supported standalone CAPABILITY.md frontmatter keys.")
+    :disclosure :risk :notes)
+  "Keys supported in each skill activation rule.")
 
-(defun magent-capability--validate-frontmatter (frontmatter &optional embedded)
-  "Reject unsupported capability FRONTMATTER.
-When EMBEDDED is non-nil, accept the complete SKILL.md schema."
-  (let ((allowed (if embedded
-                     magent-skills--frontmatter-keys
-                   magent-capability--frontmatter-keys)))
-    (cl-loop for (key _value) on frontmatter by #'cddr
-             unless (memq key allowed)
-             do (error "Unsupported capability frontmatter key: %s" key)))
-  (unless (or embedded (plist-member frontmatter :name))
-    (error "Capability frontmatter is missing required key: :name"))
-  frontmatter)
+(defconst magent-capability--activation-sequence-keys
+  '(:capability-skills :modes :features :files :prompt-keywords)
+  "Activation fields represented as JSON arrays.")
 
 (defun magent-capability-register (capability)
   "Register CAPABILITY while retaining definitions from other layers."
@@ -219,20 +199,6 @@ When EMBEDDED is non-nil, accept the complete SKILL.md schema."
   "Return sorted capability names visible in SCOPE."
   (sort (mapcar #'car (magent-capability--effective-entries scope)) #'string<))
 
-(defun magent-capability--source-owner (filepath)
-  "Classify FILEPATH for capability governance purposes."
-  (pcase (plist-get
-          (magent-file-loader-classify-source
-           filepath
-           :user-dirs magent-capability-directories
-           :project-relative-dir ".magent/capabilities"
-           :default-layer 'external-metadata)
-          :layer)
-    ('builtin 'maintainer)
-    ('project 'project)
-    ('user 'user)
-    (_ 'external-metadata)))
-
 (defun magent-capability--source-owner-from-layer (source-layer)
   "Return capability metadata owner for SOURCE-LAYER."
   (pcase source-layer
@@ -240,16 +206,6 @@ When EMBEDDED is non-nil, accept the complete SKILL.md schema."
     ('project 'project)
     ('user 'user)
     (_ 'external-metadata)))
-
-(defun magent-capability--list-files (&optional directories)
-  "List all capability files in DIRECTORIES."
-  (if directories
-      (magent-file-loader-list-named-files-ordered
-       directories magent-capability-file-name)
-    (magent-file-loader-list-definition-files
-     magent-capability-file-name
-     :user-dirs magent-capability-directories
-     :project-relative-dir ".magent/capabilities")))
 
 (defun magent-capability--parse-source-kind (value)
   "Parse capability source kind VALUE."
@@ -378,27 +334,48 @@ capabilities."
   (and (plist-member frontmatter :capability)
        (plist-get frontmatter :capability)))
 
-(defun magent-capability-load-file (filepath)
-  "Load a capability definition from FILEPATH."
+(defun magent-capability--activation-from-json (rule filepath source owner)
+  "Create a capability from JSON RULE read from FILEPATH with SOURCE and OWNER."
+  (let ((name (and (listp rule) (plist-get rule :name))) frontmatter)
+    (unless (and (stringp name) (not (string-blank-p name)))
+      (error "Activation rule requires a non-empty string name"))
+    (cl-loop for (key value) on rule by #'cddr do
+             (unless (memq key magent-capability--activation-keys)
+               (error "Unknown key %s in activation rule %s" key name))
+             (cond
+              ((null value))
+              ((memq key magent-capability--activation-sequence-keys)
+               (unless (and (vectorp value) (cl-every #'stringp value))
+                 (error "%s in activation rule %s must be an array of strings"
+                        key name))
+               (setq frontmatter (plist-put frontmatter key (append value nil))))
+              ((stringp value)
+               (setq frontmatter (plist-put frontmatter key value)))
+              (t (error "%s in activation rule %s must be a string" key name))))
+    (magent-capability--from-frontmatter
+     frontmatter (string-trim (or (plist-get rule :notes) "")) filepath source owner)))
+
+(defun magent-capability-load-activations-file (filepath)
+  "Register all rules in the skill-root activation file at FILEPATH.
+Return the registered rules in file order.  A malformed file registers none."
   (condition-case err
-      (let* ((definition (magent-file-loader-read-definition filepath))
-             (frontmatter (plist-get definition :frontmatter))
-             (body (string-trim (plist-get definition :body)))
-             (source (magent-file-loader-classify-source
-                      filepath
-                      :user-dirs magent-capability-directories
-                      :project-relative-dir ".magent/capabilities")))
-        (when frontmatter
-          (magent-capability--validate-frontmatter frontmatter)
-          (let* ((owner (magent-capability--source-owner filepath))
-                 (capability (magent-capability--from-frontmatter
-                              frontmatter body filepath source owner)))
-            (magent-capability-register capability)
-            (magent-log "INFO loaded capability: %s owner=%s"
-                        (magent-capability-name capability) owner)
-            capability)))
+      (let* ((rules (with-temp-buffer
+                      (insert-file-contents filepath)
+                      (json-parse-string (buffer-string)
+                                         :object-type 'plist :null-object nil)))
+             (source (magent-skills-classify-source filepath))
+             (owner (magent-capability--source-owner-from-layer
+                     (plist-get source :layer))))
+        (unless (vectorp rules)
+          (error "Expected an array of skill activation rules"))
+        (let ((capabilities
+               (mapcar (lambda (rule)
+                         (magent-capability--activation-from-json rule filepath source owner))
+                       rules)))
+          (mapc #'magent-capability-register capabilities)
+          capabilities))
     (error
-     (magent-log "ERROR loading capability file %s: %s"
+     (magent-log "ERROR loading skill activations %s: %s"
                  filepath (error-message-string err))
      nil)))
 
@@ -411,7 +388,6 @@ capabilities."
         (when (and frontmatter
                    (magent-capability--frontmatter-capability-p frontmatter))
           (magent-skills--validate-frontmatter frontmatter)
-          (magent-capability--validate-frontmatter frontmatter t)
           (let* ((name (or (plist-get frontmatter :name)
                            (file-name-nondirectory
                             (directory-file-name
@@ -447,37 +423,25 @@ capabilities."
       (magent-log "INFO loaded %d skill capability file(s)" count))
     count))
 
-(defun magent-capability-load-all (&optional directories)
-  "Load all capability files from DIRECTORIES."
-  (let* ((files (magent-capability--list-files directories))
-         (count (magent-file-loader-load-all
-                 files
-                 #'magent-capability-load-file)))
-    (when (> count 0)
-      (magent-log "INFO loaded %d capability file(s)" count))
-    count))
+(defun magent-capability--load-skill-roots (directories)
+  "Load skill-embedded rules and named activation rules from DIRECTORIES."
+  (if directories
+      (+ (magent-capability-load-skill-capabilities directories)
+         (cl-loop for directory in directories
+                  for file = (expand-file-name "activations.json" directory)
+                  when (file-exists-p file)
+                  sum (length (magent-capability-load-activations-file file))))
+    0))
 
 (defun magent-capability-initialize-static ()
-  "Load skill-declared and user-global capability definitions."
-  (magent-capability-load-skill-capabilities
-   (magent-skills-definition-directories))
-  (magent-capability-load-all magent-capability-directories))
+  "Load activation rules from built-in and user-global skill roots."
+  (magent-capability--load-skill-roots (magent-skills-definition-directories)))
 
 (defun magent-capability-load-project-scope (scope)
-  "Reload project-local capability definitions for SCOPE."
+  "Reload activation rules from the Magent skill root for SCOPE."
   (magent-capability-remove-project-scope scope)
-  (let ((skill-directories
-         (magent-file-loader-project-subdir-for-scope
-          ".magent/skills" scope))
-        (capability-directories
-         (magent-file-loader-project-subdir-for-scope
-          ".magent/capabilities" scope)))
-    (+ (if skill-directories
-           (magent-capability-load-skill-capabilities skill-directories)
-         0)
-       (if capability-directories
-           (magent-capability-load-all capability-directories)
-         0))))
+  (magent-capability--load-skill-roots
+   (magent-file-loader-project-subdir-for-scope ".magent/skills" scope)))
 
 (defun magent-capability--project-scopes ()
   "Return project scopes to refresh from the registry and current context."
@@ -746,13 +710,14 @@ source for contextual capability resolution."
 
 (defun magent-capability--skill-usable-p
     (skill-name available-tools &optional scope)
-  "Return non-nil when SKILL-NAME's tool requirements are AVAILABLE-TOOLS."
-  (magent-skills-tool-requirements-satisfied-p
-   skill-name available-tools scope))
+  "Return non-nil when SKILL-NAME is eligible to be selected automatically."
+  (and (magent-skills-implicit-invocation-allowed-p skill-name scope)
+       (magent-skills-tool-requirements-satisfied-p
+        skill-name available-tools scope)))
 
 (defun magent-capability--apply-tool-availability
     (match available-tools &optional scope)
-  "Downgrade MATCH when no linked skill can use AVAILABLE-TOOLS."
+  "Downgrade MATCH when no linked skill can be selected with AVAILABLE-TOOLS."
   (when (eq (magent-capability-match-status match) 'active)
     (let* ((capability (magent-capability-match-capability match))
            (skills (magent-capability-skills capability))
@@ -765,7 +730,13 @@ source for contextual capability resolution."
         (setf (magent-capability-match-status match) 'suggested
               (magent-capability-match-reasons match)
               (append (magent-capability-match-reasons match)
-                      '("declared-tools-unavailable"))))))
+                      (list (if (cl-some
+                                 (lambda (name)
+                                   (magent-skills-implicit-invocation-allowed-p
+                                    name scope))
+                                 skills)
+                                "declared-tools-unavailable"
+                              "implicit-invocation-disabled")))))))
   match)
 
 (defun magent-capability--sort-matches (matches)

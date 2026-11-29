@@ -16,6 +16,23 @@ intentional tagged release is planned as ~v0.2.0~.
 
 - Action agent and Answer Steps accept ~:max-tokens~ to set a maximum output
   token count for their provider requests.
+
+- ~/continue~ starts a fresh turn for the latest interrupted conversation
+  work. ~/continue status~ reports recorded tool outcomes and related child
+  jobs without requesting a model.
+- Skill directories may set ~policy.allow_implicit_invocation~ in
+  ~agents/openai.yaml~. The default is ~true~. Setting it to ~false~ reserves
+  the skill for explicit invocation.
+
+- Codex child jobs can propose one exact replacement in an existing project
+  file. The parent applies it with ~apply_agent_edit~, using the disk revision
+  captured at delegation and the existing file permissions and buffer checks.
+
+- The interactive ~edit-buffer~ Action saves an explicitly selected file buffer
+  before editing its disk revision. It edits a selected non-file buffer or region
+  directly in Emacs. Repository edits can ask to save a conflicting visiting
+  buffer with ~save_file_buffer~ and a live revision.
+
 - ACP inline image prompts. Frontends may send ~image~ content blocks with
   PNG, JPEG, WebP, or GIF payloads; Magent validates and stores them in a
   private content-addressed media directory, records a small ledger reference,
@@ -97,6 +114,9 @@ intentional tagged release is planned as ~v0.2.0~.
   capabilities, Doctor, and trusted context-provider extensions.
 
 ** Changed
+
+- Codex child jobs read within the project. Magent declines ACP workspace
+  permission requests for writes, commands, and additional directories.
 
 - A remote directory without a detected project is now its own session scope
   instead of the shared ~global~ scope. Sharing ~global~ across hosts mixed
@@ -183,6 +203,10 @@ intentional tagged release is planned as ~v0.2.0~.
   ignored, are no longer written.
 
 ** Removed
+
+- Standalone ~CAPABILITY.md~ discovery and its directory and filename settings.
+  Shared Skill activation rules now load from ~activations.json~ at skill
+  roots. See the [[file:docs/ONBOARDING.org::*Shared Skill Activation Rules][migration guide]] for the one-way exporter.
 
 - Removed the bundled ~/memory-init~, ~/memory-refresh~, and ~/memory-clear~
   Actions and their Emacs-profile implementation. Personal profile memory now

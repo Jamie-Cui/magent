@@ -8,7 +8,7 @@ Magent is an Emacs-native AI coding agent. Its core design choice is that a seri
 
 The boundary is intentionally narrow:
 
-- Magent-owned turns use ~gptel-request~ for provider calls. The optional Codex child executor opens an ACP connection through ~magent-codex.el~ and uses Codex's model and workspace tools.
+- Magent-owned turns use ~gptel-request~ for provider calls. The optional Codex child executor opens an ACP connection through ~magent-codex.el~ and uses Codex's model and workspace read tools. Magent applies edit proposals through its own file tools.
 - Conversational interaction is supported only through ~agent-shell~ and its in-process ACP adapter. Explicit registered Actions may also expose trusted ~M-x~ command wrappers without creating another conversation frontend.
 - Agent execution, Action invocation, tool orchestration, permission decisions, sessions, skills, capabilities, and child-agent jobs are owned by Magent.
 - Codex-style seatbelt, bubblewrap, sandbox, and shell isolation are out of scope. Magent permissions are workflow controls and audit records, not an OS security boundary.
@@ -39,8 +39,8 @@ The canonical tool catalog declares one locality for every tool:
 
 | Locality | Tools | Contract |
 |----------+-------+----------|
-| ~local~ | ~emacs_read~, ~emacs_eval~, ~emacs_eval_live~, ~read_tool_output~, child-agent tools, ~update_plan~, ~web_search~ | Runs on the Emacs host. ~emacs_eval~ passes the TRAMP project root to the local child as data. |
-| ~tramp-file~ | ~read_file~, ~write_file~, ~edit_file~, ~glob~ | Local Elisp uses Emacs file APIs; a remote resource is accessed through TRAMP, without starting a project-host process. |
+| ~local~ | ~emacs_read~, ~edit_buffer~, ~emacs_eval~, ~emacs_eval_live~, ~read_tool_output~, child-job lifecycle tools, ~update_plan~, ~web_search~ | Runs on the Emacs host. ~emacs_eval~ passes the TRAMP project root to the local child as data. |
+| ~tramp-file~ | ~read_file~, ~write_file~, ~edit_file~, ~save_file_buffer~, ~apply_agent_edit~, ~glob~ | Local Elisp uses Emacs file APIs; a remote resource is accessed through TRAMP, without starting a project-host process. |
 | ~project-process~ | ~bash~, ~grep~ | The only tools allowed to start on the project host. Remote execution uses the TRAMP process handler explicitly; search selects ~rg~ or same-host ~git grep~. |
 
 Execution locality never comes from ambient ~default-directory~ alone.  A
@@ -141,9 +141,9 @@ state containers.
 
 ** Tools, Permissions, And Audit
 
-~magent-tools.el~ owns one canonical catalog of 19 ~gptel-tool~ structs:
+~magent-tools.el~ owns the canonical catalog of ~gptel-tool~ structs.
 
-- ~read_file~, ~write_file~, ~edit_file~
+- ~read_file~, ~write_file~, ~edit_file~, ~save_file_buffer~, ~edit_buffer~, ~apply_agent_edit~
 - ~grep~, ~glob~, ~bash~
 - ~emacs_read~, ~emacs_eval~, ~emacs_eval_live~, ~read_tool_output~
 - ~spawn_agent~, ~send_agent_message~, ~wait_agent~, ~list_agents~, ~close_agent~
@@ -156,6 +156,12 @@ return SHA-256 revisions. ~write_file~ and ~edit_file~ require the expected
 revision (or ~absent~ for creation), then reject stale disk state as well as
 dirty visiting buffers. Clean visiting buffers are changed and saved through
 Emacs, while unvisited files use atomic disk replacement.
+
+The interactive ~edit-buffer~ Action saves an explicitly selected visiting
+buffer before submitting a file-backed turn. Its edit target restricts file
+mutations to that path. Non-file targets retain the actual live buffer and
+selection bounds for ~edit_buffer~. In repository turns, ~save_file_buffer~
+requires one-time approval and checks the live revision before saving.
 
 ~emacs_read~ accepts only fixed, bounded live-state operations; it accepts no
 Elisp form or function name. ~emacs_eval~ starts a fresh ~emacs -Q --batch~
@@ -242,7 +248,8 @@ Magent has three file-backed extension layers:
 
 - Custom agents under ~.magent/agent/*.md~.
 - Skills under bundled ~skills/~, user ~~/.emacs.d/magent/skills~, and project ~.magent/skills/~.
-- Capability metadata embedded in skills with ~capability: true~, plus standalone ~CAPABILITY.md~ files under user capability directories and project ~.magent/capabilities/~ when trigger metadata should live outside one skill.
+- Skill activation rules declared with ~capability: true~ in ~SKILL.md~ or
+  listed in ~activations.json~ at a user skill root or under ~.magent/skills/~.
 
 Actions are a separate Elisp-native extension layer. ~magent-action.el~ is one
 deep module that owns the generator Workflow DSL, managed Step runtime, layered

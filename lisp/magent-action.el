@@ -196,7 +196,7 @@
 (cl-defun magent-action--make-agent-step
     (name prompt &key agent skills buffers append-argument-p tools
           max-tokens effort thinking (result 'value) request-context
-          resource-blocks terminal-p)
+          resource-blocks edit-target turn-metadata terminal-p)
   "Create an agent or terminal Answer Step named NAME for PROMPT.
 AGENT selects a request-local agent.  SKILLS selects instruction skills.
 BUFFERS contributes model-visible snapshots, and APPEND-ARGUMENT-P controls
@@ -204,7 +204,9 @@ whether the Action argument is appended.  TOOLS is the exact tool allowlist.
 MAX-TOKENS, EFFORT, and THINKING are normalized request-local sampling
 overrides.  RESULT selects the returned value.  REQUEST-CONTEXT carries
 runtime-only metadata, while RESOURCE-BLOCKS carries model-visible resources.
-TERMINAL-P creates an Answer Step instead of an intermediate agent Step."
+EDIT-TARGET limits edits to the file or live buffer explicitly selected by the
+user.  TURN-METADATA adds application-specific ledger fields.  TERMINAL-P
+creates an Answer Step instead of an intermediate agent Step."
   (magent-action--normalize-step-name name)
   (unless (stringp prompt)
     (error "Magent Action agent Step requires a string prompt: %S" prompt))
@@ -220,6 +222,8 @@ TERMINAL-P creates an Answer Step instead of an intermediate agent Step."
            append-argument-p))
   (unless (proper-list-p tools)
     (error "Expected exact tool list, got: %S" tools))
+  (unless (magent-action--plist-p turn-metadata)
+    (error "Expected Step turn metadata plist, got: %S" turn-metadata))
   (magent-action--validate-result-mode result)
   (let ((max-tokens-option (magent-max-tokens-normalize-option max-tokens))
         (effort-option (magent-effort-normalize-option effort))
@@ -240,6 +244,8 @@ TERMINAL-P creates an Answer Step instead of an intermediate agent Step."
            :thinking thinking-option
            :result (if terminal-p 'full result)
            :request-context request-context
+           :edit-target edit-target
+           :turn-metadata turn-metadata
            :resource-blocks resource-blocks))))
 
 (defmacro magent-workflow-agent-turn (name prompt &rest options)
@@ -1340,7 +1346,8 @@ REASON may be a string or a `magent-execution-result' for direct invocations."
           (append
            (magent-action-turn-metadata invocation step)
            (unless terminal-p (list :workflow-activity t))
-           (and content-blocks (list :content-blocks content-blocks))))
+           (and content-blocks (list :content-blocks content-blocks))
+           (magent-action--step-option step :turn-metadata)))
          submission-id)
     (setq submission-id
           (magent-runtime-submit
@@ -1352,6 +1359,7 @@ REASON may be a string or a `magent-execution-result' for direct invocations."
            :max-tokens (magent-action--step-option step :max-tokens)
            :effort (magent-action--step-option step :effort)
            :thinking (magent-action--step-option step :thinking)
+           :edit-target (magent-action--step-option step :edit-target)
            :context
            (append request-context
                    (magent-action-invocation-request-context invocation))

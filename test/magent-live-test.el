@@ -1126,6 +1126,90 @@ return that path."
           (should (equal (plist-get tool-content :name) "emacs_eval"))
           (should (equal (plist-get tool-content :result) "42")))))))
 
+(ert-deftest magent-live-test-edit-buffer-action-edits-only-selected-region ()
+  "Run the interactive edit Action through the live tool loop."
+  :tags '(:magent-live-smoke)
+  (require 'magent)
+  (require 'gptel-openai)
+  (magent-live-test--with-isolated-runtime
+    (with-temp-buffer
+      (insert "same\nsame")
+      (goto-char 6)
+      (let ((transient-mark-mode t)
+            (gptel-backend (gptel-make-openai "magent-live-edit" :key "test-key"))
+            (gptel-model 'gpt-4o-mini)
+            (revision (magent-tools-buffer-revision))
+            (calls 0)
+            completion)
+        (set-mark (point-max))
+        (activate-mark)
+        (magent-runtime-ensure-initialized)
+        (cl-letf
+            (((symbol-function 'gptel-request)
+              (lambda (_prompt &rest kwargs)
+                (cl-incf calls)
+                (let ((callback (plist-get kwargs :callback)))
+                  (if (= calls 1)
+                      (let* ((tool (car gptel-tools))
+                             (args (list :old_text "same" :new_text "changed"
+                                         :expected_revision revision))
+                             (call (list :id "call_edit_region" :name "edit_buffer"
+                                         :args args))
+                             (info (list :content "" :tool-use (list call))))
+                        (should (equal (mapcar #'gptel-tool-name gptel-tools)
+                                       '("edit_buffer")))
+                        (run-at-time
+                         0 nil
+                         (lambda ()
+                           (funcall callback
+                                    (cons 'tool-call (list (list tool args nil call)))
+                                    info))))
+                    (run-at-time 0 nil callback t '(:content "Edited."))))
+                nil)))
+          (magent-action-run
+           "edit-buffer" :argument "Change the selected text"
+           :on-complete (lambda (status result)
+                          (setq completion (list status result))))
+          (magent-live-test--wait-until (lambda () completion))
+          (ert-info ((magent-execution-result-content-string (cadr completion)))
+            (should (eq (car completion) 'completed)))
+          (should (= calls 2))
+          (should (equal (buffer-string) "same\nchanged")))))))
+
+(ert-deftest magent-live-test-continue-interrupted-turn ()
+  "Run explicit continuation through the session queue and sampling adapter."
+  :tags '(:magent-live-smoke)
+  (require 'magent)
+  (require 'gptel-openai)
+  (magent-live-test--with-isolated-runtime
+    (magent-runtime-ensure-initialized)
+    (let* ((runtime (magent-runtime-session-current))
+           (session (magent-runtime-session-magent-session runtime))
+           (thread (magent-session-thread-ledger session))
+           (original (magent-thread-create-turn thread "Test recovery"))
+           (gptel-backend (gptel-make-openai "magent-live-continue" :key "test-key"))
+           (gptel-model 'gpt-4o-mini)
+           (calls 0)
+           completion)
+      (magent-session-reconcile-after-restart session)
+      (cl-letf (((symbol-function 'gptel-request)
+                 (lambda (_prompt &rest kwargs)
+                   (cl-incf calls)
+                   (run-at-time 0 nil (plist-get kwargs :callback)
+                                t '(:content "Continued."))
+                   nil)))
+        (magent-action-invoke
+         "continue" runtime :on-complete
+         (lambda (status result) (setq completion (list status result))))
+        (magent-live-test--wait-until (lambda () completion)))
+      (ert-info ((magent-execution-result-content-string (cadr completion)))
+        (should (eq (car completion) 'completed)))
+      (should (= calls 1))
+      (let ((continued (car (last (magent-thread-turns thread)))))
+        (should (eq (magent-thread-turn-status continued) 'completed))
+        (should (equal (plist-get (magent-thread-turn-metadata continued) :continued-from)
+                       (magent-thread-turn-id original)))))))
+
 (ert-deftest magent-live-test-command-answer-snapshots-live-buffer ()
   "Run a terminal Answer Step with one immutable live-buffer resource."
   :tags '(:magent-live-smoke)

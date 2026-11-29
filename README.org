@@ -166,7 +166,7 @@ them. Every registration requires one ~:workflow~ and an explicit
 ~:session-policy~. A ~user~ command can override an installed ~package~ or
 ~builtin~ Action with the same name. Registering the same name, layer, and
 canonical scope again replaces that slot's previous definition. The core
-~/compact~ and ~/skills~ names remain reserved.
+~/compact~, ~/continue~, and ~/skills~ names remain reserved.
 
 * Configuration
 
@@ -351,10 +351,10 @@ next prompt.
 
 Elisp-native slash commands are registered through the public
 ~magent-action-register~ API and can be selected from agent-shell's slash menu.
-By default, agent-shell advertises nine bundled
+By default, agent-shell advertises ten bundled
 commands: ~/explain~, ~/fix~, ~/init~, ~/review~, ~/test~,
-~/compact~, ~/authority~, ~/skills~, and ~/doctor~. The five prompt commands own package
-Org resources and do not activate same-name skills.
+~/compact~, ~/continue~, ~/authority~, ~/skills~, and ~/doctor~. The five
+prompt commands own package Org resources and do not activate same-name skills.
 
 Doctor is an optional built-in Action group. Customize
 ~magent-action-enabled-builtins~, or use ~setopt~, to disable it at runtime:
@@ -527,7 +527,7 @@ per project, add ~.magent/agent/codex.md~:
 
 #+begin_src markdown
 ---
-description: Implement and test agreed changes with Codex
+description: Inspect the project and propose focused changes with Codex
 mode: subagent
 executor: codex
 model: "your-codex-model-id"
@@ -536,9 +536,9 @@ model: "your-codex-model-id"
 
 Set the ID to a model available to your Codex account, or omit the field for
 the Codex default. Ask the primary agent to use ~send_agent_message~ for
-follow-ups on the existing job. Permissions requested by Codex workspace
-tools appear in the original Magent conversation. See [[file:docs/AGENT_JOBS.org][Child-agent jobs]]
-for the conditions for resuming a saved thread.
+follow-ups on the existing job. Codex can inspect the project and propose
+one text replacement for an existing file. Magent applies the proposal
+through its own permissions and revision checks. See [[file:docs/AGENT_JOBS.org][Child-agent jobs]].
 
 * Available Tools
 
@@ -549,6 +549,8 @@ The AI agent has access to these tools (can be customized per agent):
 | ~read_file~          | no          | Read explicit disk/live-buffer source and return revision |
 | ~write_file~         | yes         | Revision-checked atomic write; rejects dirty buffers     |
 | ~edit_file~          | yes         | Revision-checked exact replacement; rejects conflicts    |
+| ~save_file_buffer~   | yes         | Save a visiting buffer with one-time approval            |
+| ~edit_buffer~        | yes         | Edit the selected non-file buffer at its expected revision |
 | ~grep~               | no          | Regex search via ripgrep or Git with per-file revisions  |
 | ~glob~               | no          | Bounded, event-loop-sliced glob traversal               |
 | ~bash~               | yes         | Execute shell commands (default timeout 300s)           |
@@ -557,6 +559,7 @@ The AI agent has access to these tools (can be customized per agent):
 | ~emacs_eval_live~    | yes         | Explicit dangerous arbitrary eval in the live Emacs     |
 | ~read_tool_output~   | no          | Page a spilled result within the current session        |
 | ~spawn_agent~        | yes         | Start a durable child-agent job                         |
+| ~apply_agent_edit~   | yes         | Apply a ready Codex proposal at its captured revision   |
 | ~send_agent_message~ | yes         | Send follow-up input to a live child job                |
 | ~wait_agent~         | no          | Wait for child jobs and return status/results           |
 | ~list_agents~        | no          | List child-agent jobs for the current session           |
@@ -576,7 +579,7 @@ build profile asks for shell, arbitrary Emacs evaluation, and general file
 writes, while some other side-effecting operations are allowed. File-specific
 deny rules still apply. Permission bypass disables ordinary checks and should
 be used only deliberately, but it cannot suppress the once-only approval on
-~emacs_eval~ and ~emacs_eval_live~. It also cannot re-enable a globally
+~emacs_eval~, ~emacs_eval_live~, and ~save_file_buffer~. It also cannot re-enable a globally
 disabled tool or add a tool omitted from an Action's exact ~:tools~ allowlist.
 
 ** Web search and source reading
