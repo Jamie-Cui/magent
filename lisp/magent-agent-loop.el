@@ -284,7 +284,7 @@ being normalized into structured tool calls."
                  cmd magent-agent-loop--tool-input-summary-max-length
                  nil nil "...")
               "?"))
-           ((member name '("read_file" "write_file" "edit_file"))
+           ((member name '("read_file" "write_file" "edit_file" "apply_agent_edit"))
             (or (plist-get args :path) "?"))
            ((string= name "grep")
             (format "%s in %s"

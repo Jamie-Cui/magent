@@ -11,7 +11,7 @@ Magent has one Action registry projected onto two user-facing command surfaces:
 - *Interactive commands* are ~M-x~ wrappers over Actions that opt into
   interactive exposure.
 
-The bundled package provides nine slash commands by default. Doctor also
+The bundled package provides ten slash commands by default. Doctor also
 exposes an ~M-x magent-action-run-*~ wrapper and uses an isolated durable
 session.
 
@@ -37,6 +37,7 @@ Type a slash command as the prompt in the Magent agent-shell buffer:
 /review
 /fix focus on the failing session persistence test
 /compact preserve exact filenames and remaining failures
+/continue status
 /authority
 /skills
 /$code-review focus on the queue
@@ -57,9 +58,20 @@ provider submission.
 | ~/review~  | Review current changes for defects      | Read-only review; leads with findings and test gaps |
 | ~/test~    | Run and interpret relevant tests        | Runs focused tests; may fix an in-scope failure when appropriate |
 | ~/compact~ | Summarize the current conversation      | Replaces older model context with a continuation summary |
+| ~/continue~ | Continue interrupted conversation work | Use ~/continue status~ to inspect recorded outcomes and child jobs |
 | ~/authority~ | Show effective tool authority | Reports exposure, rule/override source, approval policy, and execution boundary without a provider request |
 | ~/skills~  | List instruction skills in this session scope | Local, provider-free discovery |
 | ~/doctor~  | Diagnose Magent and current runtime state | Uses bounded probes and one sanitized tool-free request |
+
+** ~/continue~
+
+Reopening a session restores its history and reconciles work interrupted by
+an Emacs restart. In an idle conversation, use ~/continue status~ to see
+completed tool calls, calls whose outcomes need checking, and related child
+jobs. Use ~/continue~ to start a new turn for the latest interrupted
+conversation work. The turn uses the current session's tool permissions
+and checks the workspace before retrying work with uncertain outcomes.
+An interrupted Action other than ~/continue~ requires a new invocation.
 
 ** ~/compact~
 
@@ -443,6 +455,18 @@ Management names retain their ~manage:~ prefix in frontends without grouping.
 Choose an entry and press ~RET~. ~C-u M-x magent-action~ reads an argument only
 when selecting an Action; management commands use their own interactive prompts.
 Tool permissions follow the existing agent/session rules.
+
+Choose ~edit-buffer~ from ~M-x magent-action~ while visiting the text to edit.
+Magent prompts for an editing instruction. A file-visiting buffer is saved
+first, and the turn reads and edits that file on disk. Select a region to
+identify the relevant lines. A non-file buffer is edited directly in Emacs,
+within the active region or accessible buffer. A version change during the
+turn produces a conflict.
+
+In an ordinary repository turn, a dirty visiting buffer blocks edits to its
+file. Magent can continue on independent files and request one-time approval
+to save the affected buffer. The save is conditional on its live revision,
+and subsequent edits use the saved disk revision.
 
 | Management entry | Purpose and availability |
 |------------------+--------------------------|

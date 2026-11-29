@@ -18,6 +18,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'yaml)
 (require 'magent-config)
 (require 'magent-file-loader)
 (require 'magent-log)
@@ -153,7 +154,8 @@ use a skill - make it count."
   (requires-project nil)
   (file-path nil)
   (source-layer 'builtin)
-  source-scope)
+  source-scope
+  (allow-implicit-invocation t))
 
 (cl-defstruct (magent-skill-descriptor
                (:constructor magent-skill-descriptor-create)
@@ -254,6 +256,11 @@ sorted by skill name and do not expose prompt bodies or executable handlers."
 (defun magent-skills-get (name &optional scope)
   "Return effective skill NAME visible in SCOPE."
   (cdr (assoc name (magent-skills--effective-entries scope))))
+
+(defun magent-skills-implicit-invocation-allowed-p (name &optional scope)
+  "Return non-nil unless effective skill NAME disables implicit invocation."
+  (let ((skill (magent-skills-get name scope)))
+    (or (null skill) (magent-skill-allow-implicit-invocation skill))))
 
 (defun magent-skills-list (&optional scope)
   "Return registered skill names visible in SCOPE."
@@ -481,6 +488,29 @@ TOOLS-SPEC must be a YAML sequence when present."
             tools-spec))
    (t (error "Skill tools must be a YAML sequence"))))
 
+(defun magent-skills--read-implicit-invocation (filepath)
+  "Read the optional Codex invocation policy next to SKILL.md at FILEPATH."
+  (let ((file (expand-file-name "agents/openai.yaml"
+                                (file-name-directory filepath))))
+    (if (not (file-exists-p file))
+        t
+      (condition-case err
+          (with-temp-buffer
+            (insert-file-contents file)
+            (let* ((data (yaml-parse-string (buffer-string)
+                                            :object-key-type 'string
+                                            :null-object :null :false-object :false))
+                   (policy (if data (gethash "policy" data) nil))
+                   (value (if policy (gethash "allow_implicit_invocation" policy t) t)))
+              (pcase value
+                ('t t)
+                (':false nil)
+                (_ (error "Expected a boolean allow_implicit_invocation")))))
+        (error
+         (magent-log "WARN Ignoring implicit invocation for %s: %s"
+                     filepath (error-message-string err))
+         nil)))))
+
 (defun magent-skills-load-file (filepath)
   "Load a skill from FILEPATH.
 Returns the skill if successful, nil otherwise."
@@ -508,6 +538,8 @@ Returns the skill if successful, nil otherwise."
                          :prompt (when (> (length body) 0) body)
                          :requires-project
                          (eq (plist-get frontmatter :requires-project) t)
+                         :allow-implicit-invocation
+                         (magent-skills--read-implicit-invocation filepath)
                          :file-path filepath
                          :source-layer (plist-get source :layer)
                          :source-scope (plist-get source :scope))))

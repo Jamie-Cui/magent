@@ -8,7 +8,7 @@ Magent 是一个 Emacs-native 的 AI coding agent。它的核心设计判断是�
 
 系统边界刻意保持清晰：
 
-- Magent 自己执行的轮次通过 ~gptel-request~ 调用模型。可选的 Codex 子任务通过 ~magent-codex.el~ 建立 ACP 连接，使用 Codex 的模型和工作区工具。
+- Magent 自己执行的轮次通过 ~gptel-request~ 调用模型。可选的 Codex 子任务通过 ~magent-codex.el~ 建立 ACP 连接，使用 Codex 的模型和工作区读取工具。Magent 通过自己的文件工具应用修改提案。
 - 会话式交互只支持 ~agent-shell~，中间由进程内 ACP adapter 连接。显式注册的 Action 也可以暴露受信任的 ~M-x~ command wrapper，但不会因此形成第二套会话 frontend。
 - Agent 执行、Action Invocation、工具编排、权限决策、会话、技能、能力解析和 child-agent jobs 由 Magent 自己管理。
 - Codex 风格的 seatbelt、bubblewrap、sandbox 和 shell isolation 不在范围内。Magent 的 permission 是工作流确认和审计，不是 OS 安全边界。
@@ -38,8 +38,8 @@ Canonical tool catalog 为每个工具声明唯一 locality：
 
 | Locality | Tools | 契约 |
 |----------+-------+------|
-| ~local~ | ~emacs_read~、~emacs_eval~、~emacs_eval_live~、~read_tool_output~、child-agent tools、~update_plan~、~web_search~ | 在 Emacs host 执行；~emacs_eval~ 只把 TRAMP project root 当作数据传给本地 child。 |
-| ~tramp-file~ | ~read_file~、~write_file~、~edit_file~、~glob~ | 本地 Elisp 调用 Emacs file API；remote resource 通过 TRAMP 访问，不启动 project-host process。 |
+| ~local~ | ~emacs_read~, ~edit_buffer~, ~emacs_eval~, ~emacs_eval_live~, ~read_tool_output~, 子任务生命周期工具, ~update_plan~, ~web_search~ | 在 Emacs host 执行。 ~emacs_eval~ 只把 TRAMP project root 当作数据传给本地 child。 |
+| ~tramp-file~ | ~read_file~, ~write_file~, ~edit_file~, ~save_file_buffer~, ~apply_agent_edit~, ~glob~ | 本地 Elisp 调用 Emacs file API。远端文件通过 TRAMP 访问，不启动项目主机进程。 |
 | ~project-process~ | ~bash~、~grep~ | 唯一允许在 project host 启动的工具；remote execution 显式使用 TRAMP process handler；search 选择 ~rg~ 或同主机的 ~git grep~。 |
 
 Execution locality 绝不只由 ambient ~default-directory~ 决定。
@@ -123,9 +123,9 @@ view 不能互相冒充 canonical state。
 
 ** 工具、权限与审计
 
-~magent-tools.el~ 通过单一 canonical catalog 暴露 19 个 ~gptel-tool~ ：
+~magent-tools.el~ 维护统一的 ~gptel-tool~ 目录。
 
-- ~read_file~ 、 ~write_file~ 、 ~edit_file~
+- ~read_file~ 、 ~write_file~ 、 ~edit_file~ 、 ~save_file_buffer~ 、 ~edit_buffer~ 、 ~apply_agent_edit~
 - ~grep~ 、 ~glob~ 、 ~bash~
 - ~emacs_read~ 、 ~emacs_eval~ 、 ~emacs_eval_live~ 、 ~read_tool_output~
 - ~spawn_agent~ 、 ~send_agent_message~ 、 ~wait_agent~ 、 ~list_agents~ 、 ~close_agent~
@@ -137,6 +137,11 @@ view 不能互相冒充 canonical state。
 expected revision（创建文件时用 ~absent~），并拒绝 stale disk state 和 dirty
 visiting buffer。Clean visiting buffer 通过 Emacs 修改并保存，没有 visiting buffer
 时则原子替换磁盘文件。
+
+交互式 ~edit-buffer~ Action 会先保存用户明确选中的文件缓冲区，再提交轮次。
+文件改动限定在该路径。对于非文件缓冲区， ~edit_buffer~ 依据实际缓冲区、
+选区边界和版本执行编辑。仓库级任务通过 ~save_file_buffer~ 请求一次性保存
+审批，执行时再次核对缓冲区版本。
 
 ~emacs_read~ 只接受固定、受限的 live-state operation，不接受 Elisp form 或任意
 function name。~emacs_eval~ 每次启动新的 ~emacs -Q --batch~ 进程，因此被执行代码
@@ -211,7 +216,8 @@ Magent 有三层 file-backed 扩展：
 
 - ~.magent/agent/*.md~ 下的 custom agents。
 - bundled ~skills/~、用户目录 ~~/.emacs.d/magent/skills~，以及项目 ~.magent/skills/~ 下的 skills。
-- 带 ~capability: true~ 的 skill frontmatter 中的 capability metadata，以及用户 capability 目录和项目 ~.magent/capabilities/~ 下的独立 ~CAPABILITY.md~。独立文件只用于触发 metadata 不应该归属于单个 skill 的场景。
+- Skill 激活规则可用 ~capability: true~ 声明在 ~SKILL.md~ 中，也可集中写在用户
+  Skill 根目录或项目 ~.magent/skills/~ 的 ~activations.json~ 中。
 
 Action 是另一层 Elisp-native 扩展。~magent-action.el~ 是一个 deep module，
 统一拥有 generator Workflow DSL、managed Step runtime、分层 registry 和 Invocation

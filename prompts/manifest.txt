@@ -4,6 +4,7 @@ agents/compaction.org
 agents/explore.org
 agents/summary.org
 agents/title.org
+actions/edit-buffer.org
 actions/explain.org
 actions/fix.org
 actions/init.org
@@ -11,6 +12,8 @@ actions/review.org
 actions/test.org
 internal/active-skills.org
 internal/additional-instruction.org
+internal/codex-edit-proposal.org
+internal/continue-interrupted.org
 internal/doctor-system.org
 internal/doctor-user.org
 internal/emacs-diagnosis.org

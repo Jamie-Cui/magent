@@ -29,7 +29,7 @@
 (require 'magent-session)
 
 (defconst magent-audit--sensitive-tools
-  '("bash" "emacs_eval" "write_file" "edit_file"
+  '("bash" "emacs_eval" "write_file" "edit_file" "apply_agent_edit"
     "spawn_agent"
     "send_agent_message" "wait_agent" "list_agents" "close_agent")
   "Tool names that are always included in audit recording.")
@@ -481,6 +481,12 @@ PROJECT-ROOT is the captured request root used to normalize path prefixes."
                      (plist-get args :path) project-root))
         (cons 'old_text_length (magent-audit--string-length (plist-get args :old_text)))
         (cons 'new_text_length (magent-audit--string-length (plist-get args :new_text)))))
+      ("apply_agent_edit"
+       (magent-audit--compact-alist
+        (cons 'path (magent-audit--path-preview
+                     (plist-get args :path) project-root))
+        (cons 'job_id (magent-audit--safe-identifier
+                       (plist-get args :job_id)))))
       ("bash"
        (magent-audit--compact-alist
         (cons 'command_length

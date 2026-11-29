@@ -11,7 +11,7 @@ The public child-agent tool surface is:
 
 | Tool | Purpose |
 |---+---|
-| ~spawn_agent~ | Start a child-agent job and return a stable job id. |
+| ~spawn_agent~ | Start a child-agent job and return a stable job id. A Codex job can name one ~edit_target~. |
 | ~send_agent_message~ | Send follow-up input to an existing child job. |
 | ~wait_agent~ | Wait for one or more jobs and return status/result data. |
 | ~list_agents~ | List child jobs for the current parent session. |
@@ -19,6 +19,7 @@ The public child-agent tool surface is:
 
 These tools share the ~agent~ permission key. The parent uses the same job ID
 with either executor. A Codex job also stores a thread ID internally for follow-ups.
+~apply_agent_edit~ applies a ready proposal and uses the ~edit~ permission.
 
 * Data Model
 
@@ -120,14 +121,22 @@ model selection, effort, and actual model. After a job completes or fails,
 parent session reload, provided the original Codex profile is available in the
 same project. If Emacs restarts with a job still queued, running, or waiting,
 Magent marks it ~cancelled~ when restoring the session. Each turn opens its own
-ACP connection. Directory permissions granted for that connection expire when
-the turn ends.
+ACP connection. Closing the job or aborting its parent cancels the active turn.
+Codex uses the workspace read tools supplied by ~codex-acp.el~ and its own
+model configuration. Magent declines workspace requests for writes, commands,
+and additional directory grants.
 
-Magent forwards each workspace permission request with the options offered by
-Codex. Only the matching request receives the decision. Closing the job or
-aborting its parent cancels the active turn and removes pending approvals.
-Codex uses the workspace tools supplied by ~codex-acp.el~ and its own model
-configuration. Magent retains the dispatch permission and task transcript.
+To delegate an edit, pass the project-relative path of one existing text file
+as ~edit_target~ to ~spawn_agent~. Magent records its disk revision before
+starting Codex. Codex returns one exact replacement with non-empty original
+text. ~wait_agent~ reports a ready ~edit_proposal~. Pass its path and job ID to
+~apply_agent_edit~ to apply it through the parent's file permissions.
+
+If the file revision changed or a visiting buffer has unsaved edits, the
+proposal stays ready and the tool reports the conflict. Resolve any unsaved
+buffer with the normal save approval flow. Send a follow-up to the same job
+to request a new proposal against the current revision. A successful
+application consumes the proposal.
 
 * Boundaries
 

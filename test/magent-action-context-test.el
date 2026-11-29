@@ -145,7 +145,7 @@
               ((symbol-function 'completing-read)
                (lambda (_prompt table &rest _)
                  (should (equal (all-completions "" table)
-                                '("doctor" "manage: sessions"
+                                '("doctor" "edit-buffer" "manage: sessions"
                                   "manage: reload-project")))
                  (let* ((metadata (completion-metadata "" table nil))
                         (affix (completion-metadata-get metadata 'affixation-function))

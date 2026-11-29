@@ -833,12 +833,13 @@ turn is created when any name is unknown or unavailable."
 (cl-defun magent-runtime-submit
     (runtime-session prompt &key context (tools :all) skills agent observer
                      approval-provider max-tokens effort thinking turn-metadata
-                     on-complete)
+                     edit-target on-complete)
   "Submit PROMPT to RUNTIME-SESSION.
 TOOLS is `:all' or an exact list of tool names.  OBSERVER receives
 request-local Magent-native events.  MAX-TOKENS, EFFORT, and THINKING are
 request-local sampling overrides; `auto' selects the provider or model default
-for the latter two."
+for the latter two.
+EDIT-TARGET carries an explicit edit selection from a trusted caller."
   (unless (magent-runtime-session-p runtime-session)
     (error "Expected runtime session, got: %S" runtime-session))
   (magent-runtime-api--assert-session-available runtime-session)
@@ -847,6 +848,8 @@ for the latter two."
     (error "Prompt is empty"))
   (unless (or (eq tools :all) (proper-list-p tools))
     (error "Expected :tools to be :all or a proper list, got: %S" tools))
+  (unless (or (null edit-target) (magent-edit-target-p edit-target))
+    (signal 'wrong-type-argument (list 'magent-edit-target-p edit-target)))
   (let* ((effective-agent
           (magent-runtime-api--resolve-agent runtime-session agent))
          (effective-tools
@@ -873,6 +876,7 @@ for the latter two."
              :approval-session session
              :ui-visibility 'none
              :origin-context context
+             :edit-target (and edit-target (copy-magent-edit-target edit-target))
              :tool-names effective-tools
              :model-route
              (and model-routing-configured-p

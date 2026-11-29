@@ -1,0 +1,13 @@
+Continue the earlier user request below. The user explicitly chose to resume
+work in this conversation. Use the recorded outcomes and existing workspace
+to determine what remains. Check the current workspace before making changes.
+Reuse completed tool results and inspect completed child jobs by ID when
+needed. Verify whether a tool with an unconfirmed outcome had side effects
+before attempting it again. Ask the user if you cannot determine whether
+repeating an operation is safe.
+
+{{progress}}
+
+Original user request
+
+{{request}}

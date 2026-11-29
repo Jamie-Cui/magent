@@ -85,7 +85,7 @@ lazy initialization；agent registry、skills、slash commands 和 capabilities 
 
 *关键文件：*
 
-- ~magent-tools.el~ ：单一 canonical catalog 中的 19 个 ~gptel-tool~ structs，包括显式 disk/live-buffer source 的 read、revision-checked write/edit、grep/glob、bash、emacs_read、隔离与 live eval、tool-result pagination、child-agent coordination、update_plan、web_search、web_open 和 web_find。
+- ~magent-tools.el~ ：单一 canonical catalog 中的 ~gptel-tool~ structs，包括显式 disk/live-buffer source 的 read、带版本校验的文件和缓冲区编辑、保存审批、应用子任务提案、grep/glob、bash、emacs_read、隔离与 live eval、tool-result pagination、child-agent coordination、update_plan、web_search、web_open 和 web_find。
 - ~magent-skills.el~ ：skill registry、built-in skills、file loading 和 inspection commands。
 - ~magent-skill-manager.el~ ：用户级 skills.sh finder、安全复制安装与永久删除。
 - ~magent-capability.el~ ：capability definitions、resolution 和 file-backed loading。
@@ -195,6 +195,10 @@ policy。Context provider 是可信本地 Elisp，但它嵌入的 supporting dat
 
 Skills 依次从内置 ~skills/~、用户级 ~~/.agents/skills/~ 与 ~~/.emacs.d/magent/skills/~，以及项目级 ~.agents/skills/~ 与 ~.magent/skills/~ 加载；后面的目录优先。与 Codex 兼容的最小 frontmatter 只要求 ~name~ 和 ~description~，省略 ~type~ 时默认为 ~instruction~。~license~、~metadata~ 和 ~disable-model-invocation~ 等已知 host-only 字段会作为被动 metadata 接受。~magent-find-skill~、~magent-install-skill~ 和 ~magent-delete-skill~ 只管理用户级 skill，绝不写入 ~~/.agents/skills/~。Skill 也可以通过 ~capability: true~ 声明 resolver metadata，例如 ~modes~、~features~、~files~、~prompt-keywords~ 和 ~disclosure~；Magent 会把这些 metadata 注册成激活同一个 skill 的 capability。自动激活必须命中带词边界的 keyword 来证明用户 intent；只有 context 的匹配保持 suggested。Skill 声明的 ~tools~ 会与 selected agent 实际暴露的工具核对：不兼容的自动 skill 被降级，显式选择的不兼容 skill 则给出清晰错误。Agent-shell session 的 ~Automatic capabilities~ config option 可关闭自动解析。
 
+技能可在 ~agents/openai.yaml~ 中设置 ~policy.allow_implicit_invocation~ 。
+默认值为 ~true~ 。设为 ~false~ 时仍可显式调用该技能，自动匹配会跳过它，
+包括通过成组 Capability 触发的情况。
+
 新增或 review 默认能力时保持这些概念分开：
 
 - 需要 executable trusted Elisp 时，用 ~Action~；它可以投影成 slash command、
@@ -202,10 +206,49 @@ Skills 依次从内置 ~skills/~、用户级 ~~/.agents/skills/~ 与 ~~/.emacs.d
 - ~command~ 只表示 frontend/protocol projection，不是领域对象。
 - 需要可复用 instruction，并且可以被显式或自动选择时，用 ~skill~；
   ~/$name~ 是 ACP projection，不会创建 Action。
-- 需要根据 live context 或 prompt text 自动选择某个 skill 时，用 ~capability~ 。
-- 如果 capability 只是为了激活同一个 skill，就把 metadata 和说明共址在
-  ~SKILL.md~ 。只有当触发 metadata 不属于单个 skill，或属于 scoped project
-  definition 时，才使用独立 ~CAPABILITY.md~ 。
+- 单个 Skill 自己的激活规则写在 ~SKILL.md~ 中。需要成组激活或按项目覆盖
+  触发条件时，用 ~activations.json~ 。
+
+*** 共享的 Skill 激活规则
+
+在用户 Skill 根目录（例如 ~~/.emacs.d/magent/skills/~ ）或项目的
+~.magent/skills/~ 下创建 ~activations.json~ 。每条命名规则占一个激活名额，
+可以同时选择多个 Skill。
+
+#+begin_example
+[
+  {
+    "name": "review-and-test",
+    "capability-skills": ["code-review", "test-workflow"],
+    "modes": ["prog-mode"],
+    "prompt-keywords": ["review and test"],
+    "disclosure": "active"
+  }
+]
+#+end_example
+
+可选字段包括 ~title~ 、 ~description~ 、 ~family~ 、 ~source~ 、 ~source-name~ 、
+~features~ 、 ~files~ 、 ~risk~ 和 ~notes~ 。同一作用域内，命名规则优先于同名
+~SKILL.md~ 规则。用户根目录和数组中的同名规则都以后加载的为准。项目规则
+可以覆盖该项目内的同名用户规则。关联的 Skill 仍按请求作用域解析，并保有各自的
+指令和工具要求。用 ~M-x magent-list-capabilities~ 查看规则，用
+~M-x magent-reload-capabilities~ 重新加载。
+
+迁移旧的 ~CAPABILITY.md~ 时，在已安装依赖的 Magent 仓库中运行导出脚本。
+每次转换一个作用域。按原配置的目录顺序传入文件，每个目录内按路径排序。
+自定义文件名也可使用。
+
+#+begin_src sh
+emacs -Q --batch --eval '(package-initialize)' -L lisp \
+  --eval '(setq load-prefer-newer t)' \
+  -l scripts/migrate-capabilities.el -f magent-migrate-capabilities-batch \
+  -- /path/to/first/CAPABILITY.md /path/to/second/CAPABILITY.md \
+  > /tmp/magent-activations.json
+#+end_src
+
+导出成功后，把数组写入或合并到对应的 ~activations.json~ 。用户规则放到最后一个
+配置的用户 Skill 根目录，以保留其优先级。项目规则放到对应项目的 ~.magent/skills/~ 。
+旧文件正文会导出到 ~notes~ ，原文件可保留供核对。Magent 在运行时读取 JSON 数组。
 
 ** Session Scoping
 
@@ -332,7 +375,7 @@ API。
 ** Tools、Skills 与 Capabilities
 - *magent-web.el* — 搜索源注册、异步 HTTP 与来源快照
 - *magent-web-page.el* — HTML/text/PDF 提取、分页和查找
-- *magent-tools.el* — 19 个 ~gptel-tool~ implementation 的 canonical catalog
+- *magent-tools.el* — ~gptel-tool~ implementation 的 canonical catalog
 - *magent-tool-orchestrator.el* — permission、approval、audit 与 tool-call orchestration
 - *magent-approval.el* — sensitive operation 的 user approval prompts
 - *magent-file-loader.el* — 共用的 file-backed frontmatter parser
@@ -385,7 +428,7 @@ melpazoid/MELPA recipe 中；所有 bundled Org prompt 也必须在
 
 ** 5. ~magent-tools.el~
 
-*复杂原因：* 19 个 tool implementation 各自有 side effects、process lifecycle、revision contract、spill retention、child-agent runtime state 和 error handling。~emacs_read~ 使用捕获的 origin buffer，~emacs_eval~ 使用一次性 child process，~emacs_eval_live~ 刻意跨入主进程。
+*复杂原因：* 各个 tool implementation 有 side effects、process lifecycle、revision contract、spill retention、child-agent runtime state 和 error handling。 ~emacs_read~ 使用捕获的 origin buffer， ~emacs_eval~ 使用一次性 child process， ~emacs_eval_live~ 刻意跨入主进程。
 
 *修改建议：* child-eval cleanup 和 host-owned timeout 必须可靠；两个任意 eval tool 的 once-only approval、spill 的 session isolation、写入的 revision validation、child-agent status persistence 和 parent/child request-context inheritance 都不能弱化。
 

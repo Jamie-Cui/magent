@@ -11,7 +11,7 @@ Magent 把同一个 Action registry 投影为两类用户可见的 command 入�
 - *Interactive commands* 是选择了 interactive exposure 的 Action spec 对应的
   ~M-x~ wrapper。
 
-当前内置包默认提供 9 个 slash commands。Doctor 还提供
+当前内置包默认提供 10 个 slash commands。Doctor 还提供
 ~M-x magent-action-run-*~ wrapper，并使用独立 durable session。
 
 Doctor 是可选的内置 Action 组。可以 Customize
@@ -34,6 +34,7 @@ Action registry 和活动 ACP command menu 会立即刷新；已经开始的 Act
 /review
 /fix 重点检查失败的 session persistence test
 /compact 保留准确的文件名和未解决的失败
+/continue status
 /authority
 /skills
 /$code-review 重点检查 queue
@@ -52,9 +53,17 @@ instruction skill；skill 不存在或在当前 scope 不可用时，会在提�
 | ~/review~  | 审查当前改动中的缺陷                | 只读审查，优先报告问题和测试缺口 |
 | ~/test~    | 运行并解释相关测试                  | 运行聚焦测试；适当时可修复范围内失败 |
 | ~/compact~ | 总结当前对话                        | 用续接摘要替换较早的模型上下文 |
+| ~/continue~ | 续跑中断的对话任务 | 用 ~/continue status~ 查看工具和子任务状态 |
 | ~/authority~ | 查看实际工具权限 | 不请求 provider，显示暴露状态、规则/override 来源、approval policy 和 execution boundary |
 | ~/skills~ | 列出当前 session scope 的 instruction skills | 本地发现，不请求 provider |
 | ~/doctor~ | 诊断 Magent 和当前 runtime | 使用有界 probes 和一次脱敏、无工具请求 |
+
+** ~/continue~
+
+重新打开会话会恢复历史，并标记因 Emacs 重启而中断的工作。会话空闲时，
+用 ~/continue status~ 查看已完成的工具调用、需要核对的结果和相关子任务。
+用 ~/continue~ 开启新轮次，接续最近一次中断的对话任务。新轮次沿用当前会话
+的工具权限，并在重试结果未确认的操作前核对工作区。其他 Action 中断后需重新调用。
 
 ** ~/compact~
 

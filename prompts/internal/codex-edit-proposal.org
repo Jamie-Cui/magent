@@ -1,0 +1,13 @@
+Propose one exact text replacement for the existing project file {{path}}.
+Use the workspace read tools to inspect the file. The replacement must use
+one non-empty, unique piece of original text. A longer unique excerpt can
+contain multiple changes. Use matching case and preserve whitespace.
+
+End your response with the marker on its own line and one JSON object directly
+below it. Magent applies the proposal. Use the actual file path and text in
+place of the example values.
+
+#+begin_example
+MAGENT_EDIT_PROPOSAL
+{"path":"relative-file","old_text":"original text","new_text":"replacement"}
+#+end_example

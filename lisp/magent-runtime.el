@@ -77,6 +77,13 @@ wins; when all functions return nil, scope is derived from
            :remove-project magent-capability-remove-project-scope))
   "Ordered initialization and project-loading pipeline for definitions.")
 
+(cl-defstruct (magent-edit-target (:constructor magent-edit-target-create))
+  "File identity or the editable range of a non-file buffer."
+  file
+  buffer
+  begin
+  end)
+
 (cl-defstruct (magent-request-context
                (:constructor magent-request-context-create)
                (:copier nil))
@@ -114,7 +121,8 @@ wins; when all functions return nil, scope is derived from
   live-p
   event-context
   audit-context
-  abort-controller)
+  abort-controller
+  edit-target)
 
 (defun magent-request-context--copy-audit-snapshot (snapshot)
   "Return an independent scalar copy of audit SNAPSHOT."

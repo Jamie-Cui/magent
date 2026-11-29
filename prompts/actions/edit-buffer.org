@@ -1,0 +1,16 @@
+#+title: Edit selected buffer
+
+Apply the user's requested change to the selected target.
+
+{{target}}
+
+- For a disk file, read the saved file with ~read_file~ and ~source=disk~.
+  Use its revision for each edit. Use the indicated lines to locate an active
+  selection. For a new file at an absent path, use ~write_file~ with the
+  revision ~absent~.
+- For a live buffer, use the supplied snapshot and its stated revision with
+  ~edit_buffer~. Use the revision returned by a successful edit for the next
+  edit. An empty target can be filled by passing empty ~old_text~.
+
+If the tool reports a conflict, explain what changed and wait for the user to
+select a fresh target. Summarize the applied change or the specific blocker.

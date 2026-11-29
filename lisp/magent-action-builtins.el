@@ -30,8 +30,8 @@
      :title "Fix"
      :description "Diagnose and fix the current bug, failure, or regression."
      :prompt "actions/fix.org"
-     :tools (read_file write_file edit_file grep bash emacs_read
-                       emacs_eval emacs_eval_live read_tool_output))
+     :tools (read_file write_file edit_file save_file_buffer grep bash
+                       emacs_read emacs_eval emacs_eval_live read_tool_output))
     (:name "init"
      :title "Initialize project instructions"
      :description "Initialize or refresh project instructions for Magent."
@@ -173,6 +173,58 @@
    :workflow #'magent-action-builtins--authority
    :source-layer 'core))
 
+(magent-define-workflow magent-action-builtins--edit-buffer (invocation)
+  (unless (magent-action-invocation-completion-function invocation)
+    (setf (magent-action-invocation-completion-function invocation)
+          (lambda (status result)
+            (message "Magent edit %s: %s" status
+                     (truncate-string-to-width
+                      (magent-execution-result-content-string result)
+                      160 nil nil "…")))))
+  (let* ((buffer (magent-action-invocation-origin-buffer invocation))
+         (base (or (buffer-base-buffer buffer) buffer))
+         (file (when-let* ((name (buffer-file-name base)))
+                 (magent-tools-canonical-resource-path name)))
+         (argument (magent-action-invocation-argument invocation)))
+    (when (buffer-local-value 'buffer-read-only buffer)
+      (user-error "The selected buffer is read-only"))
+    (when (string-empty-p argument)
+      (setq argument (read-string "What should Magent change? ")))
+    (when (string-blank-p argument)
+      (user-error "An edit instruction is required"))
+    (setf (magent-action-invocation-argument invocation) argument)
+    (when file
+      (magent-tools-save-file-buffer base file))
+    (let* ((target
+            (with-current-buffer buffer
+              (if file
+                  (magent-edit-target-create :file file)
+                (let ((region-p (use-region-p)))
+                  (magent-edit-target-create
+                   :buffer buffer
+                   :begin (if region-p (region-beginning) (point-min))
+                   :end (if region-p (region-end) (point-max)))))))
+           (target-description
+            (with-current-buffer buffer
+              (if file
+                  (if (use-region-p)
+                      (format "Disk file %S, selected lines %d to %d."
+                              file
+                              (line-number-at-pos (region-beginning) t)
+                              (line-number-at-pos (region-end) t))
+                    (format "Disk file %S." file))
+                (format "Live buffer %S, revision %s."
+                        (buffer-name buffer)
+                        (magent-tools-buffer-revision buffer))))))
+      (magent-workflow-answer "Edit selected buffer"
+          (magent-prompt-render
+           "actions/edit-buffer.org" `((target . ,target-description)))
+        :append-argument-p t
+        :request-context (and file (list :file-path file))
+        :buffers (unless file (list buffer))
+        :edit-target target
+        :tools (if file '(read_file edit_file write_file) '(edit_buffer))))))
+
 (cl-defun magent-action-builtins-register
     (&optional (enabled-builtins magent-action-enabled-builtins))
   "Register bundled Magent Actions as one atomic refresh.
@@ -186,6 +238,13 @@ ENABLED-BUILTINS controls the optional Action groups and defaults to
     (when (memq 'doctor enabled-builtins)
       (magent-action-builtin-doctor-register))
     (magent-action-builtins--register-prompt-actions)
+    (magent-action-register
+     "edit-buffer"
+     :description "Edit the current buffer or active region with Magent."
+     :exposure '(interactive)
+     :session-policy 'current
+     :workflow #'magent-action-builtins--edit-buffer
+     :source-layer 'builtin)
     (magent-action-skills-register))
   (magent-action--registry-changed))
 

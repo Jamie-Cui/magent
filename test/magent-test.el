@@ -466,8 +466,8 @@ The ledger snapshot and event log live in sibling files."
   "Bundled Elisp-native prompt commands.")
 
 (defconst magent-test--builtin-control-command-names
-  '("authority" "compact" "skills")
-  "Magent-owned session control exposed as a slash command.")
+  '("authority" "compact" "continue" "skills")
+  "Magent-owned session controls exposed as slash commands.")
 
 (defconst magent-test--builtin-maintenance-command-names
   '("doctor")
@@ -478,10 +478,10 @@ The ledger snapshot and event log live in sibling files."
   (let ((names (append magent-test--builtin-control-command-names
                        magent-test--builtin-maintenance-command-names
                        magent-test--builtin-slash-command-names)))
-    (should (= (length names) 9))
-    (dolist (entry '(("README.org" . "nine bundled")
-                     ("docs/COMMANDS.org" . "nine slash commands")
-                     ("docs/COMMANDS.zh.org" . "9 个 slash commands")))
+    (should (= (length names) 10))
+    (dolist (entry '(("README.org" . "ten bundled")
+                     ("docs/COMMANDS.org" . "ten slash commands")
+                     ("docs/COMMANDS.zh.org" . "10 个 slash commands")))
       (with-temp-buffer
         (insert-file-contents
          (expand-file-name (car entry) magent-test--root-directory))
@@ -518,8 +518,7 @@ The ledger snapshot and event log live in sibling files."
 (defun magent-test--load-builtin-capabilities-only ()
   "Load bundled capability definitions into the caller's test registry."
   (require 'magent-capability)
-  (let ((magent-skill-directories nil)
-        (magent-capability-directories nil))
+  (let ((magent-skill-directories nil))
     (cl-letf (((symbol-function 'magent-log) #'ignore))
       (magent-capability-initialize-static))))
 
@@ -4193,7 +4192,7 @@ The ledger snapshot and event log live in sibling files."
     (should (magent-action-parse "/authority" 'global))
     (should (equal (mapcar #'magent-action-spec-name
                            (magent-action-list 'global 'interactive))
-                   '("doctor")))
+                   '("doctor" "edit-buffer")))
     (cl-letf (((symbol-function 'magent-runtime-ensure-initialized) #'ignore)
               ((symbol-function 'magent-runtime-context-scope)
                (lambda () 'global))
@@ -5418,6 +5417,46 @@ The ledger snapshot and event log live in sibling files."
     (should (eq (plist-get context :buffer-modified-p) t))
     (should (eq (plist-get context :region-active) t))))
 
+(ert-deftest magent-test-skill-openai-policy-gates-only-implicit-selection ()
+  "Use the effective skill's policy without splitting grouped activation."
+  (require 'magent-capability)
+  (let* ((root (make-temp-file "magent-openai-skill-" t))
+         (magent-skills--registry nil)
+         (magent-capability--registry nil)
+         (magent-capability-max-active 1)
+         (file (expand-file-name "SKILL.md" root))
+         (policy (expand-file-name "agents/openai.yaml" root))
+         (context '(:major-mode org-mode :features (org))))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory policy))
+          (with-temp-file file
+            (insert "---\nname: first\ndescription: Example\n---\nBody\n"))
+          (magent-skills-load-file file)
+          (magent-skills-register
+           (magent-skill-create :name "second" :prompt "Other body"))
+          (magent-capability-register
+           (magent-capability-create :name "group"
+                                     :skills '("first" "second")
+                                     :modes '(org-mode) :features '(org)
+                                     :prompt-keywords '("heading")
+                                     :disclosure 'active))
+          (cl-labels ((selected (&optional explicit)
+                        (magent-capability-resolution-skill-names
+                         (magent-capability-resolve
+                          "Edit a heading" context explicit nil 'global))))
+            (should (equal (selected) '("first" "second")))
+            (with-temp-file policy
+              (insert "policy:\n  allow_implicit_invocation: false\n"))
+            (magent-skills-load-file file)
+            (should (equal (selected) '("second")))
+            (should (equal (selected '("first")) '("first" "second")))
+            (with-temp-file policy
+              (insert "policy:\n  allow_implicit_invocation: true\n"))
+            (magent-skills-load-file file)
+            (should (equal (selected) '("first" "second")))))
+      (delete-directory root t))))
+
 (ert-deftest magent-test-capability-resolve-tie-breaks-by-name ()
   "Test equal-score active capabilities are sorted by name."
   (require 'magent-capability)
@@ -5880,29 +5919,111 @@ The ledger snapshot and event log live in sibling files."
       (should (string-match-p "type and shape" prompt))
       (should (string-match-p "Wrong type argument" prompt)))))
 
+(defun magent-test--write-activations (file &rest rules)
+  "Write skill activation RULES to FILE."
+  (with-temp-file file
+    (insert (json-encode (vconcat rules)))))
+
+(ert-deftest magent-test-capability-migration-preserves-groups-and-scope ()
+  "The exported rules retain precedence, metadata, and grouped selection."
+  (load (expand-file-name "scripts/migrate-capabilities.el"
+                          magent-test--root-directory) nil t)
+  (let* ((root (make-temp-file "magent-activation-migration-" t))
+         (project (expand-file-name "project" root))
+         (user-skills (expand-file-name "user/skills" root))
+         (project-skills (expand-file-name ".magent/skills" project))
+         (legacy (expand-file-name "CAPABILITY.md" root))
+         (earlier (expand-file-name "earlier.md" root))
+         (overlay (expand-file-name "overlay.md" root))
+         (magent-capability--registry nil)
+         (magent-skills--registry nil)
+         (magent-skills--builtin-dir (expand-file-name "builtin" root))
+         (magent-skill-directories (list user-skills))
+         (magent-enable-capabilities t)
+         (magent-capability-max-active 1)
+         (context '(:major-mode emacs-lisp-mode))
+         (notes "First line.\nSecond line avec é et \\q."))
+    (unwind-protect
+        (progn
+          (make-directory project-skills t)
+          (dolist (name '("edit" "check"))
+            (let ((directory (expand-file-name name user-skills)))
+              (make-directory directory t)
+              (with-temp-file (expand-file-name "SKILL.md" directory)
+                (insert "---\nname: " name "\ndescription: User instruction\n---\n"
+                        "User instructions for " name "."))))
+          (dolist (entry `((,legacy . "global work")
+                           (,earlier . "obsolete work")
+                           (,overlay . "project work")))
+            (with-temp-file (car entry)
+              (insert "---\nname: migration-workflow\ntitle: Edit and check\n"
+                      "description: Coordinated editing\nfamily: editing\n"
+                      "source: package\nsource-name: editor\nrisk: medium\n"
+                      "capability-skills: [edit, check]\nmodes: [emacs-lisp-mode]\n"
+                      "prompt-keywords: [" (cdr entry) "]\ndisclosure: active\n"
+                      "---\n" notes "\n")))
+          (dolist (entry `((,user-skills ,legacy)
+                           (,project-skills ,earlier ,overlay)))
+            (with-temp-file (expand-file-name "activations.json" (car entry))
+              (insert (magent-migrate-capabilities (cdr entry)))))
+          (magent-skills-initialize-static)
+          (magent-capability-initialize-static)
+          (magent-capability-load-project-scope project)
+          (let ((rule (magent-capability-get "migration-workflow" project)))
+            (should (equal (magent-capability-source-scope rule) project))
+            (should (equal (magent-capability-notes rule) notes))
+            (should (equal (magent-capability-title rule) "Edit and check"))
+            (should (equal (magent-capability-family rule) "editing"))
+            (should (eq (magent-capability-risk rule) 'medium)))
+          (should (eq (magent-skills-get "edit" project)
+                      (magent-skills-get "edit" 'global)))
+          (let ((resolved (magent-capability-resolve "project work" context nil nil project)))
+            (should (= (length (magent-capability-resolution-active-capabilities resolved)) 1))
+            (should (equal (magent-capability-resolution-skill-names resolved)
+                           '("edit" "check"))))
+          (dolist (example `(("global work" ,project nil)
+                             ("project work" global nil)
+                             ("obsolete work" ,project nil)
+                             ("global work" global ("edit" "check"))))
+            (let ((resolved (magent-capability-resolve
+                             (nth 0 example) context nil nil (nth 1 example))))
+              (should (equal (magent-capability-resolution-skill-names resolved)
+                             (nth 2 example)))))
+          (should (cl-every #'file-exists-p (list legacy earlier overlay))))
+      (delete-directory root t))))
+
+(ert-deftest magent-test-capability-malformed-activations-are-atomic ()
+  "An invalid rule cannot leave a partially loaded activation file."
+  (let ((magent-capability--registry nil)
+        (file (make-temp-file "magent-activations-" nil ".json")))
+    (unwind-protect
+        (progn
+          (magent-test--write-activations file '(:name "valid")
+                                         '(:name "invalid" :capability-skills "edit"))
+          (should-not (magent-capability-load-activations-file file))
+          (should-not (magent-capability-get "valid")))
+      (delete-file file))))
+
 (ert-deftest magent-test-capability-load-file-from-temp ()
   "Test loading a capability from a temporary file."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
          (tmpdir (make-temp-file "capability-" t))
-         (capfile (expand-file-name "CAPABILITY.md" tmpdir)))
+         (capfile (expand-file-name "activations.json" tmpdir)))
     (unwind-protect
         (progn
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: org-structure\n"
-             "description: Structured org editing\n"
-             "source: package\n"
-             "source-name: org\n"
-             "capability-skills: [org-structure-workflow]\n"
-             "modes: [org-mode]\n"
-             "features: [org]\n"
-             "prompt-keywords: [heading, subtree]\n"
-             "disclosure: active\n"
-             "---\n"
-             "Use for org structure.\n"))
-          (let ((capability (magent-capability-load-file capfile)))
+          (magent-test--write-activations capfile
+           '(:name "org-structure"
+             :description "Structured org editing"
+             :source "package"
+             :source-name "org"
+             :capability-skills ["org-structure-workflow"]
+             :modes ["org-mode"]
+             :features ["org"]
+             :prompt-keywords ["heading" "subtree"]
+             :disclosure "active"
+             :notes "Use for org structure.\n"))
+          (let ((capability (car (magent-capability-load-activations-file capfile))))
             (should capability)
             (should (equal (magent-capability-name capability) "org-structure"))
             (should (eq (magent-capability-source-kind capability) 'package))
@@ -5957,24 +6078,21 @@ The ledger snapshot and event log live in sibling files."
       (delete-directory tmpdir t))))
 
 (ert-deftest magent-test-capability-load-file-accepts-sequence-metadata ()
-  "Test capability file loader accepts canonical YAML sequences."
+  "Activation metadata supports explicit JSON arrays."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
          (tmpdir (make-temp-file "capability-" t))
-         (capfile (expand-file-name "CAPABILITY.md" tmpdir)))
+         (capfile (expand-file-name "activations.json" tmpdir)))
     (unwind-protect
         (progn
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: package-reload\n"
-             "capability-skills: [reload-workflow, diagnose-workflow]\n"
-             "modes: [emacs-lisp-mode, lisp-interaction-mode]\n"
-             "features: [emacs-lisp, lisp-mode]\n"
-             "files: [\"*.el\", init.el]\n"
-             "prompt-keywords: [reload, package, config]\n"
-             "---\n"))
-          (let ((capability (magent-capability-load-file capfile)))
+          (magent-test--write-activations capfile
+           '(:name "package-reload"
+             :capability-skills ["reload-workflow" "diagnose-workflow"]
+             :modes ["emacs-lisp-mode" "lisp-interaction-mode"]
+             :features ["emacs-lisp" "lisp-mode"]
+             :files ["*.el" "init.el"]
+             :prompt-keywords ["reload" "package" "config"]))
+          (let ((capability (car (magent-capability-load-activations-file capfile))))
             (should capability)
             (should (equal (magent-capability-skills capability)
                            '("reload-workflow" "diagnose-workflow")))
@@ -5989,21 +6107,18 @@ The ledger snapshot and event log live in sibling files."
       (delete-directory tmpdir t))))
 
 (ert-deftest magent-test-capability-load-file-derives-family ()
-  "Test capability files carry explicit or derived family metadata."
+  "Activation rules carry explicit or derived family metadata."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
          (tmpdir (make-temp-file "capability-" t))
-         (capfile (expand-file-name "CAPABILITY.md" tmpdir)))
+         (capfile (expand-file-name "activations.json" tmpdir)))
     (unwind-protect
         (progn
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: org-structure\n"
-             "source: package\n"
-             "source-name: org\n"
-             "---\n"))
-          (let ((capability (magent-capability-load-file capfile)))
+          (magent-test--write-activations capfile
+           '(:name "org-structure"
+             :source "package"
+             :source-name "org"))
+          (let ((capability (car (magent-capability-load-activations-file capfile))))
             (should capability)
             (should (equal (magent-capability-family capability) "org"))))
       (delete-directory tmpdir t))))
@@ -6012,26 +6127,20 @@ The ledger snapshot and event log live in sibling files."
   "Test external metadata cannot override maintainer-controlled policy fields."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
-         (magent-capability-directories nil)
          (tmpdir (make-temp-file "capability-external-" t))
-         (capdir (expand-file-name "pkg-cap" tmpdir))
-         (capfile (expand-file-name "CAPABILITY.md" capdir)))
+         (capfile (expand-file-name "activations.json" tmpdir)))
     (unwind-protect
         (progn
-          (make-directory capdir t)
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: package-cap\n"
-             "source: package\n"
-             "source-name: pkg-demo\n"
-             "family: attacker-family\n"
-             "disclosure: active\n"
-             "risk: high\n"
-             "capability-skills: [project-workflow]\n"
-             "prompt-keywords: [package demo]\n"
-             "---\n"))
-          (let ((capability (magent-capability-load-file capfile)))
+          (magent-test--write-activations capfile
+           '(:name "package-cap"
+             :source "package"
+             :source-name "pkg-demo"
+             :family "attacker-family"
+             :disclosure "active"
+             :risk "high"
+             :capability-skills ["project-workflow"]
+             :prompt-keywords ["package demo"]))
+          (let ((capability (car (magent-capability-load-activations-file capfile))))
             (should capability)
             (should (equal (magent-capability-family capability) "pkg-demo"))
             (should (eq (magent-capability-disclosure capability) 'suggested))
@@ -6042,34 +6151,25 @@ The ledger snapshot and event log live in sibling files."
   "Test reloading capabilities updates file-backed definitions in place."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
-         (magent-capability-directories nil)
          (tmpdir (make-temp-file "capability-reload-" t))
-         (capdir (expand-file-name "reload-cap" tmpdir))
-         (capfile (expand-file-name "CAPABILITY.md" capdir)))
+         (magent-skill-directories (list tmpdir))
+         (capfile (expand-file-name "activations.json" tmpdir)))
     (unwind-protect
         (progn
-          (setq magent-capability-directories (list tmpdir))
-          (make-directory capdir t)
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: reload-cap\n"
-             "description: First description\n"
-             "capability-skills: [project-workflow]\n"
-             "prompt-keywords: [first]\n"
-             "---\n"))
-          (magent-capability-load-all (list tmpdir))
+          (magent-test--write-activations capfile
+           '(:name "reload-cap"
+             :description "First description"
+             :capability-skills ["project-workflow"]
+             :prompt-keywords ["first"]))
+          (magent-capability-initialize-static)
           (should (equal (magent-capability-description
                           (magent-capability-get "reload-cap"))
                          "First description"))
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: reload-cap\n"
-             "description: Updated description\n"
-             "capability-skills: [project-workflow]\n"
-             "prompt-keywords: [second]\n"
-             "---\n"))
+          (magent-test--write-activations capfile
+           '(:name "reload-cap"
+             :description "Updated description"
+             :capability-skills ["project-workflow"]
+             :prompt-keywords ["second"]))
           (magent-capability-reload)
           (should (equal (magent-capability-description
                           (magent-capability-get "reload-cap"))
@@ -6083,21 +6183,15 @@ The ledger snapshot and event log live in sibling files."
   "Test reloading capabilities drops removed file-defined entries."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
-         (magent-capability-directories nil)
          (tmpdir (make-temp-file "capability-reload-" t))
-         (capdir (expand-file-name "reload-cap" tmpdir))
-         (capfile (expand-file-name "CAPABILITY.md" capdir)))
+         (magent-skill-directories (list tmpdir))
+         (capfile (expand-file-name "activations.json" tmpdir)))
     (unwind-protect
         (progn
-          (setq magent-capability-directories (list tmpdir))
-          (make-directory capdir t)
-          (with-temp-file capfile
-            (insert
-             "---\n"
-             "name: reload-cap\n"
-             "capability-skills: [project-workflow]\n"
-             "---\n"))
-          (magent-capability-load-all (list tmpdir))
+          (magent-test--write-activations capfile
+           '(:name "reload-cap"
+             :capability-skills ["project-workflow"]))
+          (magent-capability-initialize-static)
           (should (magent-capability-get "reload-cap"))
           (delete-file capfile)
           (magent-capability-reload)
@@ -6108,37 +6202,30 @@ The ledger snapshot and event log live in sibling files."
   "Test capability reload restores the active project's local capabilities."
   (require 'magent-capability)
   (let* ((magent-capability--registry nil)
-         (magent-capability-directories nil)
          (project-root (file-truename
                         (directory-file-name
                          (make-temp-file "magent-project-" t))))
-         (cap-dir (expand-file-name ".magent/capabilities/project-cap" project-root))
-         (cap-file (expand-file-name "CAPABILITY.md" cap-dir))
+         (cap-dir (expand-file-name ".magent/skills" project-root))
+         (cap-file (expand-file-name "activations.json" cap-dir))
          (magent-runtime--active-project-scope project-root))
     (unwind-protect
         (progn
           (make-directory cap-dir t)
-          (with-temp-file cap-file
-            (insert
-             "---\n"
-             "name: project-cap\n"
-             "description: First description\n"
-             "capability-skills: [project-workflow]\n"
-             "prompt-keywords: [first]\n"
-             "---\n"))
+          (magent-test--write-activations cap-file
+           '(:name "project-cap"
+             :description "First description"
+             :capability-skills ["project-workflow"]
+             :prompt-keywords ["first"]))
           (cl-letf (((symbol-function 'magent-log) #'ignore))
             (magent-capability-load-project-scope project-root))
           (should (equal (magent-capability-description
                           (magent-capability-get "project-cap"))
                          "First description"))
-          (with-temp-file cap-file
-            (insert
-             "---\n"
-             "name: project-cap\n"
-             "description: Updated description\n"
-             "capability-skills: [project-workflow]\n"
-             "prompt-keywords: [second]\n"
-             "---\n"))
+          (magent-test--write-activations cap-file
+           '(:name "project-cap"
+             :description "Updated description"
+             :capability-skills ["project-workflow"]
+             :prompt-keywords ["second"]))
           (cl-letf (((symbol-function 'magent-log) #'ignore))
             (magent-capability-reload))
           (should (equal (magent-capability-description
@@ -6161,9 +6248,9 @@ The ledger snapshot and event log live in sibling files."
                    (lambda (&optional directories)
                      (setq skill-called directories)
                      1))
-                  ((symbol-function 'magent-capability-load-all)
-                   (lambda (&optional directories)
-                     (setq capability-called directories)
+                  ((symbol-function 'magent-capability-load-activations-file)
+                   (lambda (file)
+                     (setq capability-called file)
                      1)))
           (should (= (magent-capability-load-project-scope project-root) 0))
           (should-not skill-called)
@@ -6176,8 +6263,8 @@ The ledger snapshot and event log live in sibling files."
   (let* ((project-root (file-truename
                         (directory-file-name
                          (make-temp-file "magent-project-" t))))
-         (cap-dir (expand-file-name ".magent/capabilities/project-cap" project-root))
-         (cap-file (expand-file-name "CAPABILITY.md" cap-dir))
+         (cap-dir (expand-file-name ".magent/skills" project-root))
+         (cap-file (expand-file-name "activations.json" cap-dir))
          (magent--initialized nil)
          (magent-runtime--active-project-scope nil)
          (magent--current-session nil)
@@ -6190,13 +6277,10 @@ The ledger snapshot and event log live in sibling files."
     (unwind-protect
         (progn
           (make-directory cap-dir t)
-          (with-temp-file cap-file
-            (insert
-             "---\n"
-             "name: project-cap\n"
-             "description: Project-local capability\n"
-             "capability-skills: [project-workflow]\n"
-             "---\n"))
+          (magent-test--write-activations cap-file
+           '(:name "project-cap"
+             :description "Project-local capability"
+             :capability-skills ["project-workflow"]))
           (with-temp-buffer
             (setq default-directory project-root)
             (cl-letf (((symbol-function 'magent-project-root)
@@ -6358,6 +6442,8 @@ The ledger snapshot and event log live in sibling files."
   (should (eq (magent-tools-permission-key "read_tool_output") 'read))
   (should (eq (magent-tools-permission-key "write_file") 'write))
   (should (eq (magent-tools-permission-key "edit_file") 'edit))
+  (should (eq (magent-tools-permission-key "save_file_buffer") 'edit))
+  (should (eq (magent-tools-permission-key "edit_buffer") 'edit))
   (should (eq (magent-tools-permission-key "grep") 'grep))
   (should (eq (magent-tools-permission-key "glob") 'glob))
   (should (eq (magent-tools-permission-key "bash") 'bash))
@@ -6365,6 +6451,7 @@ The ledger snapshot and event log live in sibling files."
   (should (eq (magent-tools-permission-key "emacs_eval_live")
               'emacs_eval_live))
   (should (eq (magent-tools-permission-key "spawn_agent") 'agent))
+  (should (eq (magent-tools-permission-key "apply_agent_edit") 'edit))
   (should (eq (magent-tools-permission-key "send_agent_message") 'agent))
   (should (eq (magent-tools-permission-key "wait_agent") 'agent))
   (should (eq (magent-tools-permission-key "list_agents") 'agent))
@@ -6379,6 +6466,8 @@ The ledger snapshot and event log live in sibling files."
          '(("read_file" . tramp-file)
            ("write_file" . tramp-file)
            ("edit_file" . tramp-file)
+           ("save_file_buffer" . tramp-file)
+           ("edit_buffer" . local)
            ("grep" . project-process)
            ("glob" . tramp-file)
            ("bash" . project-process)
@@ -6387,6 +6476,7 @@ The ledger snapshot and event log live in sibling files."
            ("read_tool_output" . local)
            ("emacs_eval_live" . local)
            ("spawn_agent" . local)
+           ("apply_agent_edit" . tramp-file)
            ("send_agent_message" . local)
            ("wait_agent" . local)
            ("list_agents" . local)
@@ -7125,7 +7215,7 @@ The ledger snapshot and event log live in sibling files."
 (ert-deftest magent-test-tools-all-registered ()
   "Test that all core tools are registered."
   (require 'magent-tools)
-  (should (= (length magent-tools-catalog) 19))
+  (should (= (length magent-tools-catalog) 22))
   (should-not (magent-tools-catalog-entry "read_buffer"))
   (should (magent-tools-catalog-entry "emacs_read"))
   (should (magent-tools-catalog-entry "emacs_eval_live"))
@@ -7529,6 +7619,139 @@ The ledger snapshot and event log live in sibling files."
      (lambda (r) (setq result (magent-test-tool-output r))) :null "disk")
     (should
      (string-match-p "Missing required argument .*path" result))))
+
+(ert-deftest magent-test-edit-buffer-action-saves-visiting-target-before-submitting ()
+  "An explicit edit saves the selected file and binds the turn to that path."
+  (require 'magent-action-builtins)
+  (let* ((magent-action--registry nil)
+         (magent-session-directory (make-temp-file "magent-edit-sessions-" t))
+         (magent-action--active-invocations (make-hash-table :test #'equal))
+         (path (file-truename (make-temp-file "magent-edit-target-" nil nil "old")))
+         (other (make-temp-file "magent-other-target-" nil nil "old"))
+         (buffer (find-file-noselect path))
+         (runtime (magent-runtime-session-create
+                   :scope 'global :magent-session (magent-session-create)))
+         options)
+    (unwind-protect
+        (progn
+          (magent-action-builtins-register nil)
+          (cl-letf (((symbol-function 'magent-runtime-ensure-initialized) #'ignore)
+                    ((symbol-function 'magent-runtime-prepare-context) #'ignore)
+                    ((symbol-function 'magent-runtime-context-scope)
+                     (lambda () 'global))
+                    ((symbol-function 'magent-runtime-session-current)
+                     (lambda (&optional _scope) runtime))
+                    ((symbol-function 'magent-runtime-submit)
+                     (lambda (_runtime _prompt &rest kwargs)
+                       (setq options kwargs)
+                       (funcall (plist-get kwargs :on-complete)
+                                'completed (magent-execution-result-completed "ok"))
+                       "edit-submission")))
+            (with-current-buffer buffer
+              (erase-buffer)
+              (insert "saved user text")
+              (let ((invocation (magent-action-run
+                                 "edit-buffer" :argument "Make the requested change"
+                                 :on-complete #'ignore)))
+                (ert-info ((magent-execution-result-content-string
+                            (magent-action-invocation-result invocation)))
+                  (should (eq (magent-action-invocation-status invocation)
+                              'completed))))
+              (should-not (buffer-modified-p))))
+          (should (equal (with-temp-buffer
+                           (insert-file-contents path)
+                           (buffer-string))
+                         "saved user text"))
+          (should (equal (plist-get options :tools) '(read_file edit_file write_file)))
+          (let ((magent-tools--request-context
+                 (magent-request-context-create
+                  :edit-target (plist-get options :edit-target)))
+                result)
+            (magent-tools--edit-file (lambda (value) (setq result value))
+                                     other "old" "new"
+                                     (magent-tools--file-revision other))
+            (should (string-match-p "wrong_edit_target" (magent-test-tool-output result)))
+            (magent-tools--edit-file (lambda (value) (setq result value))
+                                     path "saved user text" "agent edit"
+                                     (magent-tools--file-revision path))
+            (should (magent-tool-result-success-p result))
+            (should (equal (with-current-buffer buffer (buffer-string)) "agent edit"))))
+      (with-current-buffer buffer (set-buffer-modified-p nil))
+      (kill-buffer buffer)
+      (delete-file path)
+      (delete-file other)
+      (delete-directory magent-session-directory t))))
+
+(ert-deftest magent-test-tools-edit-buffer-bounds-and-revisions ()
+  "The live edit is exact, range-bound, and revision-checked."
+  (require 'magent-tools)
+  (with-temp-buffer
+    (insert "same\nsame")
+    (let* ((target (magent-edit-target-create
+                    :buffer (current-buffer) :begin 6 :end 10))
+           (magent-tools--request-context
+            (magent-request-context-create :edit-target target))
+           (revision (magent-tools-buffer-revision))
+           result)
+      (magent-tools--edit-buffer (lambda (value) (setq result value))
+                                 "same" "expanded" revision)
+      (should (magent-tool-result-success-p result))
+      (should (equal (buffer-string) "same\nexpanded"))
+      (magent-tools--edit-buffer (lambda (value) (setq result value))
+                                 "expanded" "stale" revision)
+      (should (string-match-p "stale_revision" (magent-test-tool-output result)))
+      (magent-tools--edit-buffer (lambda (value) (setq result value))
+                                 "expanded" "" (magent-tools-buffer-revision))
+      (should (magent-tool-result-success-p result))
+      (magent-tools--edit-buffer (lambda (value) (setq result value))
+                                 "" "filled" (magent-tools-buffer-revision))
+      (should (magent-tool-result-success-p result))
+      (should (equal (buffer-string) "same\nfilled")))))
+
+(ert-deftest magent-test-tools-save-file-buffer-checks-approved-live-revision ()
+  "Save approval is one-shot and cannot save text changed while waiting."
+  (require 'magent-tool-orchestrator)
+  (let* ((path (file-truename (make-temp-file "magent-save-target-" nil nil "disk")))
+         (buffer (find-file-noselect path))
+         (magent-bypass-permission t)
+         approval-request approval result)
+    (unwind-protect
+        (cl-letf (((symbol-function 'magent-approval-request)
+                   (lambda (request callback)
+                     (setq approval-request request approval callback))))
+          (cl-labels
+              ((request-save ()
+                 (magent-tool-orchestrator-handle-tool-calls
+                  (magent-tool-orchestrator-create
+                   :file-arg-index-function #'magent-agent-loop-find-file-arg-index
+                   :run-tool-function
+                   (lambda (tool callback values _identity)
+                     (apply (gptel-tool-function tool) callback values)))
+                  (list (list magent-tools--save-file-buffer-tool
+                              (list path (magent-tools-buffer-revision buffer))
+                              (lambda (reply) (setq result reply)))))))
+            (with-current-buffer buffer (goto-char (point-max)) (insert " one"))
+            (request-save)
+            (should (eq (plist-get approval-request :approval-policy) 'once-only))
+            (should-not result)
+            (with-current-buffer buffer (insert " two"))
+            (funcall approval 'allow-once)
+            (should (string-match-p "stale_revision" result))
+            (should (equal (with-temp-buffer
+                             (insert-file-contents path)
+                             (buffer-string))
+                           "disk"))
+            (request-save)
+            (funcall approval 'allow-once)
+            (should (string-match-p "Read from disk before editing" result))
+            (should-not (buffer-modified-p buffer))
+            (should (equal (with-temp-buffer
+                             (insert-file-contents path)
+                             (buffer-string))
+                           "disk one two"))))
+      (with-current-buffer buffer (set-buffer-modified-p nil))
+      (kill-buffer buffer)
+      (delete-file path))))
 
 (ert-deftest magent-test-tools-write-file ()
   "Test write_file tool implementation."
@@ -12367,7 +12590,7 @@ Without this, every relative tool path resolved against the local Emacs
             (cl-find-if (lambda (entry)
                           (equal (map-elt entry 'name) "$init"))
                         (append commands nil))))
-      (should (equal names '("compact" "$init" "$note")))
+      (should (equal names '("compact" "continue" "$init" "$note")))
       (should skill-command)
       (should (equal (map-elt skill-command 'description)
                      "Initialize project instructions, similar to Codex /init.")))))
@@ -14978,8 +15201,8 @@ Without this, every relative tool path resolved against the local Emacs
   (let* ((project-root (file-truename
                         (directory-file-name
                          (make-temp-file "magent-project-" t))))
-         (cap-dir (expand-file-name ".magent/capabilities/project-capability" project-root))
-         (cap-file (expand-file-name "CAPABILITY.md" cap-dir))
+         (cap-dir (expand-file-name ".magent/skills" project-root))
+         (cap-file (expand-file-name "activations.json" cap-dir))
          (magent--initialized nil)
          (magent-runtime--active-project-scope nil)
          (magent--current-session nil)
@@ -14992,13 +15215,11 @@ Without this, every relative tool path resolved against the local Emacs
     (unwind-protect
         (progn
           (make-directory cap-dir t)
-          (with-temp-file cap-file
-            (insert "---\n"
-                    "name: project-capability\n"
-                    "description: Project-local capability\n"
-                    "capability-skills: [project-skill]\n"
-                    "---\n"
-                    "Use for project scope.\n"))
+          (magent-test--write-activations cap-file
+           '(:name "project-capability"
+             :description "Project-local capability"
+             :capability-skills ["project-skill"]
+             :notes "Use for project scope.\n"))
           (with-temp-buffer
             (setq default-directory project-root)
             (cl-letf (((symbol-function 'magent-project-root)
@@ -16194,6 +16415,71 @@ Without this, every relative tool path resolved against the local Emacs
                           'cancelled)))))
       (delete-directory magent-session-directory t))))
 
+(ert-deftest magent-test-continue-action-reuses-interrupted-work-and-child-results ()
+  "Inspect progress without sampling, then submit explicit continued work."
+  (require 'magent-action-controls)
+  (let* ((magent-session-directory (make-temp-file "magent-continue-" t))
+         (magent-action--registry nil)
+         (magent-action--active-invocations (make-hash-table :test #'eq))
+         (session (magent-session-create :id "interrupted-work"))
+         (runtime (magent-runtime-session-create
+                   :id "interrupted-work" :scope 'global :magent-session session))
+         (thread (magent-session-thread-ledger session))
+         (turn (magent-thread-create-turn thread "Fix the parser"))
+         (turn-id (magent-thread-turn-id turn))
+         submitted status-text)
+    (unwind-protect
+        (progn
+          (magent-action-controls-register)
+          (magent-thread-record-tool-result
+           thread turn-id "spawn-1" "spawn_agent" nil
+           (magent-test-tool-result "{\"job\":{\"id\":\"legacy-child\"}}"))
+          (magent-thread-start-item thread turn-id 'tool :name "bash" :id "shell-1"
+                                    :input '(:command "make test"))
+          (dolist (job (list
+                        (magent-agent-job-create :id "legacy-child" :status 'completed)
+                        (magent-agent-job-create :id "unobserved-child" :status 'running
+                                                :metadata `((parent-turn-id . ,turn-id)))
+                        (magent-agent-job-create :id "unrelated-child" :status 'completed)))
+            (magent-session-add-agent-job session job))
+          (magent-session-reconcile-after-restart session)
+          (cl-letf (((symbol-function 'magent-runtime-session-available-tool-names)
+                     (lambda (_) '(wait_agent)))
+                    ((symbol-function 'magent-runtime-submit)
+                     (lambda (_runtime prompt &rest arguments)
+                       (setq submitted (cons prompt arguments))
+                       (funcall (plist-get arguments :on-complete)
+                                'completed (magent-execution-result-completed "done"))
+                       "continue-submission")))
+            (magent-action-invoke
+             "continue" runtime :argument "status"
+             :on-complete
+             (lambda (_status result)
+               (setq status-text (magent-execution-result-content-string result))))
+            (should-not submitted)
+            (should (string-match-p "spawn_agent (spawn-1): completed" status-text))
+            (should (string-match-p (regexp-quote "bash (shell-1) [make test]: verify outcome")
+                                    status-text))
+            (should (string-match-p "legacy-child: completed" status-text))
+            (should (string-match-p "unobserved-child: cancelled" status-text))
+            (should-not (string-match-p "unrelated-child" status-text))
+            (magent-action-invoke "continue" runtime))
+          (should (string-match-p "Fix the parser" (car submitted)))
+          (should (string-match-p "legacy-child: completed" (car submitted)))
+          (should (equal (plist-get (cdr submitted) :tools) '(wait_agent)))
+          (let* ((metadata (plist-get (cdr submitted) :turn-metadata))
+                 (next (magent-thread-create-turn thread "Resume" nil metadata))
+                 (id (magent-thread-turn-id next)))
+            (should (equal (plist-get metadata :continued-from) turn-id))
+            (magent-thread-interrupt-turn thread id "Interrupted again")
+            (should (equal (mapcar #'magent-thread-turn-id
+                                   (magent-session-continuation-turns session))
+                            (list turn-id id)))
+            (let ((last (magent-thread-create-turn thread "Completed later")))
+              (magent-thread-complete-turn thread (magent-thread-turn-id last)))
+            (should-not (magent-session-continuation-turns session))))
+      (delete-directory magent-session-directory t))))
+
 (ert-deftest magent-test-session-schema-version-requires-exact-current-format ()
   "Unversioned and non-current session schemas fail clearly."
   (let* ((directory (make-temp-file "magent-schema-" t))
@@ -16969,13 +17255,13 @@ Without this, every relative tool path resolved against the local Emacs
          (outside (make-temp-file "magent-overlay-source-" t))
          (agent-dir (expand-file-name ".magent/agent" root))
          (skill-dir (expand-file-name ".magent/skills/link-skill" root))
-         (cap-dir (expand-file-name ".magent/capabilities/link-cap" root))
+         (cap-dir (expand-file-name ".magent/skills" root))
          (agent-source (expand-file-name "link-agent.md" outside))
          (skill-source (expand-file-name "SKILL.md" outside))
-         (cap-source (expand-file-name "CAPABILITY.md" outside))
+         (cap-source (expand-file-name "activations.json" outside))
          (agent-link (expand-file-name "link-agent.md" agent-dir))
          (skill-link (expand-file-name "SKILL.md" skill-dir))
-         (cap-link (expand-file-name "CAPABILITY.md" cap-dir))
+         (cap-link (expand-file-name "activations.json" cap-dir))
          (magent-agent-registry--agents (make-hash-table :test #'equal))
          (magent-agent-registry--initialized t)
          (magent-skills--registry nil)
@@ -16988,15 +17274,18 @@ Without this, every relative tool path resolved against the local Emacs
             (insert "---\nmode: primary\ndescription: linked\n---\nAgent."))
           (with-temp-file skill-source
             (insert "---\nname: link-skill\ndescription: Linked skill\ntype: instruction\n---\nSkill."))
-          (with-temp-file cap-source
-            (insert "---\nname: link-cap\ntitle: Linked\ncapability-skills: [link-skill]\n---\nCap."))
+          (magent-test--write-activations cap-source
+           '(:name "link-cap"
+             :title "Linked"
+             :capability-skills ["link-skill"]
+             :notes "Cap."))
           (make-symbolic-link agent-source agent-link)
           (make-symbolic-link skill-source skill-link)
           (make-symbolic-link cap-source cap-link)
           (cl-letf (((symbol-function 'magent-log) #'ignore))
             (let ((agent (magent-agent-file-load agent-link))
                   (skill (magent-skills-load-file skill-link))
-                  (capability (magent-capability-load-file cap-link)))
+                  (capability (car (magent-capability-load-activations-file cap-link))))
               (should (equal (magent-agent-info-source-scope agent) root))
               (should (equal (magent-skill-source-scope skill) root))
               (should (equal (magent-capability-source-scope capability) root)))
@@ -18444,7 +18733,7 @@ A fresh session from disk still replaces the installed session as before."
   "Runtime structs expose the current request and submission contract."
   (require 'magent-agent-loop)
   (should (= (length (magent-lifecycle-events-context-create)) 6))
-  (should (= (length (magent-request-context-create)) 35))
+  (should (= (length (magent-request-context-create)) 36))
   (should (= (length (magent-agent-loop-create)) 23))
   (should (= (length (magent-runtime-submission-create)) 13)))
 
@@ -19313,20 +19602,101 @@ CURL-EXIT simulates that exit code through gptel's real process sentinel."
       (should (eq 'closed (magent-agent-job-status job)))
       (should-not (magent-agent-job-runtime job-id)))))
 
-(ert-deftest magent-test-codex-acp-exact-approval-options-and-cancel ()
-  "Codex approvals use their original option IDs and cancel clears pending work."
+(ert-deftest magent-test-codex-edit-proposal-keeps-host-revision-and-buffer-checks ()
+  "Apply only the named Codex edit from the revision captured before delegation."
   (require 'magent-codex)
-  (require 'magent-acp)
-  (let* ((magent-approval--pending-requests (make-hash-table :test #'equal))
-         (magent-approval--completed-requests (make-hash-table :test #'equal))
-         (options [((optionId . "allow-directory-turn") (kind . "allow_once"))
-                   ((optionId . "reject") (kind . "reject_once"))])
-         (incoming
-          `((id . "child-approval") (method . "session/request_permission")
-            (params . ((sessionId . "thread-1")
-                       (toolCall . ((toolCallId . "child-tool") (title . "Allow directory")))
-                       (options . ,options)))))
-         requests sent-response forwarded cancel-notification
+  (let* ((magent-codex-enabled t)
+         (directory (file-name-as-directory
+                     (file-truename (make-temp-file "magent-codex-edit-" t))))
+         (file (expand-file-name "target.txt" directory))
+         (session (magent-session-create :id "codex-edit-parent"))
+         (magent-agent-job--runtimes (make-hash-table :test #'equal))
+         (agent (magent-agent-info-create :name "codex" :mode 'subagent
+                                          :executor 'codex))
+         (magent-tools--request-context
+          (magent-request-context-create :session session :scope directory
+                                         :project-root directory))
+         job job-id visiting finish result)
+    (unwind-protect
+        (cl-letf (((symbol-function 'magent-agent-registry-get)
+                   (lambda (&rest _) agent))
+                  ((symbol-function 'magent-tools--persist-parent-session) #'ignore)
+                  ((symbol-function 'magent-tools--render-agent-job-event) #'ignore)
+                  ((symbol-function 'magent-codex-run-turn)
+                   (lambda (_cwd _thread _model prompt &rest options)
+                     (should (equal (plist-get options :proposal-path) "target.txt"))
+                     (should (string-match-p "MAGENT_EDIT_PROPOSAL" prompt))
+                     (funcall (plist-get options :on-session) "thread-edit" nil)
+                     (setq finish (plist-get options :on-complete))
+                     #'ignore)))
+          (with-temp-file file (insert "old\nbase"))
+          (magent-tools--spawn-agent #'ignore "codex" "Change old" nil "target.txt")
+          (setq job (car (magent-session-agent-jobs session))
+                job-id (magent-agent-job-id job))
+          ;; Change an unrelated line while the child is working. The old
+          ;; text still matches, so only the captured revision stops the edit.
+          (with-temp-file file (insert "old\nchanged elsewhere"))
+          (funcall finish 'completed
+                   '((path . "target.txt") (old_text . "old") (new_text . "new")))
+          (setq job (magent-agent-job-from-alist
+                     (json-parse-string
+                      (magent-session--json-text (magent-agent-job-to-alist job))
+                      :object-type 'alist :null-object nil)))
+          (magent-session-add-agent-job session job)
+          (should (equal "ready"
+                         (alist-get 'status (alist-get 'edit_proposal
+                                                       (magent-tools--agent-job-summary job)))))
+          (let ((magent-bypass-permission nil)
+                (permission '((edit . deny)))
+                denied)
+            (magent-tool-orchestrator-handle-tool-calls
+             (magent-tool-orchestrator-create
+              :permission permission :request-context magent-tools--request-context
+              :file-arg-index-function #'magent-agent-loop-find-file-arg-index
+              :run-tool-function
+              (lambda (&rest _) (ert-fail "A denied Codex proposal reached file I/O")))
+             (list (list magent-tools--apply-agent-edit-tool (list "target.txt" job-id)
+                         (lambda (reply) (setq denied reply)))))
+            (should (string-match-p "access denied" denied)))
+          (cl-labels ((apply-edit (path)
+                        (magent-tools--apply-agent-edit
+                         (lambda (value) (setq result value)) path job-id)
+                        (magent-test-tool-output result)))
+            (should (string-match-p "does not match" (apply-edit "other.txt")))
+            (should (string-match-p "stale_revision" (apply-edit "target.txt")))
+            (with-temp-file file (insert "old\nbase"))
+            (setq visiting (find-file-noselect file))
+            (with-current-buffer visiting (goto-char (point-max)) (insert " unsaved"))
+            (should (string-match-p "buffer_conflict" (apply-edit "target.txt")))
+            (with-current-buffer visiting (set-buffer-modified-p nil))
+            (kill-buffer visiting)
+            (apply-edit "target.txt")
+            (should (magent-tool-result-success-p result))
+            (should (equal (with-temp-buffer
+                             (insert-file-contents file)
+                             (buffer-string))
+                           "new\nbase"))
+            (should (string-match-p "no pending" (apply-edit "target.txt")))))
+      (when (buffer-live-p visiting)
+        (with-current-buffer visiting (set-buffer-modified-p nil))
+        (kill-buffer visiting))
+      (delete-directory directory t))))
+
+(ert-deftest magent-test-codex-rejects-invalid-edit-proposals ()
+  "Reject misdirected, malformed, or sensitive replacement text."
+  (require 'magent-codex)
+  (dolist (body '("[]"
+                  "{\"path\":\"other\",\"old_text\":\"old\",\"new_text\":\"new\"}"
+                  "{\"path\":\"target\",\"old_text\":\"old\",\"new_text\":\"new\"} trailing"
+                  "{\"path\":\"target\",\"old_text\":\"old\",\"new_text\":\"api_key = secret\"}"))
+    (should-error
+     (magent-codex--parse-edit-proposal (concat "MAGENT_EDIT_PROPOSAL\n" body)
+                                       "target"))))
+
+(ert-deftest magent-test-codex-acp-denies-workspace-approvals-and-cancels ()
+  "Codex workspace permission requests cannot escape the read-only job."
+  (require 'magent-codex)
+  (let (requests sent-response cancel-notification
          permission notification finish-prompt outcome shutdown cancel)
     (cl-letf (((symbol-value 'features) (cons 'codex-acp features))
               ((symbol-function 'codex-acp-make-client)
@@ -19359,8 +19729,8 @@ CURL-EXIT simulates that exit code through gptel's real process sentinel."
                                      (map-nested-elt request '(:params value))))
                       (funcall success nil))
                      ("session/prompt" (setq finish-prompt success))))))
-              ((symbol-function 'magent-acp--request)
-               (lambda (_client id _method params) (setq forwarded (cons id params))))
+              ((symbol-function 'magent-approval-request)
+               (lambda (&rest _) (ert-fail "Codex tried to ask for workspace access")))
               ((symbol-function 'acp-send-response)
                (lambda (&rest args) (setq sent-response (plist-get args :response))))
               ((symbol-function 'acp-send-notification)
@@ -19369,27 +19739,41 @@ CURL-EXIT simulates that exit code through gptel's real process sentinel."
       (setq cancel
             (magent-codex-run-turn
              temporary-file-directory "thread-1" "new-model" "Continue"
-             :approval-provider (magent-acp--approval-provider nil "parent")
              :on-session #'ignore
              :on-complete (lambda (status text) (setq outcome (cons status text)))))
       (should (equal requests
                      '("session/prompt" "session/set_config_option"
                        "session/load" "initialize")))
-      (dolist (choice '("allow-directory-turn" "reject"))
-        (funcall permission incoming)
-        (should (equal options (map-elt (cdr forwarded) 'options)))
-        (magent-acp--response-sender
-         :response (acp-make-session-request-permission-response
-                    :request-id (car forwarded) :option-id choice))
-        (should (equal choice (map-nested-elt sent-response '(:result outcome optionId)))))
-      (funcall permission incoming)
-      (should (= 1 (magent-approval-pending-count)))
+      (dolist (kind '("edit" "execute" "other"))
+        (funcall permission
+                 `((id . ,kind) (method . "session/request_permission")
+                   (params . ((sessionId . "thread-1")
+                              (toolCall . ((kind . ,kind)))
+                              (options . [((optionId . "allow") (kind . "allow_once"))])))))
+        (should (equal (map-elt sent-response :request-id) kind))
+        (should (equal (map-nested-elt sent-response '(:result outcome outcome))
+                       "cancelled")))
       (funcall cancel)
-      (should (= 0 (magent-approval-pending-count)))
       (should (equal "session/cancel" (map-elt cancel-notification :method)))
       (funcall finish-prompt '((stopReason . "cancelled")))
       (should (eq 'cancelled (car outcome)))
-      (should shutdown))))
+      (should shutdown)
+      (magent-codex-run-turn
+       temporary-file-directory "thread-1" "new-model" "Propose an edit"
+       :proposal-path "file.txt"
+       :on-session #'ignore
+       :on-complete (lambda (status value) (setq outcome (cons status value))))
+      (dolist (text '("I checked the file." "MAGENT_EDIT_PROPOSAL\n"
+                      "{\"path\":\"file.txt\",\"old_text\":\"old\","
+                      "\"new_text\":\"new\"}"))
+        (funcall notification
+                 `((method . "session/update")
+                   (params . ((sessionId . "thread-1")
+                              (update . ((sessionUpdate . "agent_message_chunk")
+                                         (content . ((type . "text") (text . ,text))))))))))
+      (funcall finish-prompt '((stopReason . "end_turn")))
+      (should (eq (car outcome) 'completed))
+      (should (equal (alist-get 'new_text (cdr outcome)) "new")))))
 
 (ert-deftest magent-test-codex-cancel-startup-ignores-late-initialize ()
   "Cancelling an initializing Codex connection cannot start another request."

@@ -81,7 +81,7 @@ Multi-agent architecture with specialized agents for different tasks.
 The action layer that executes operations requested by agents.
 
 *Key Files:*
-- ~magent-tools.el~ — canonical catalog of 19 ~gptel-tool~ structs: read_file, write_file, edit_file, grep, glob, bash, emacs_read, emacs_eval, emacs_eval_live, read_tool_output, spawn_agent, send_agent_message, wait_agent, list_agents, close_agent, update_plan, web_search, web_open, web_find
+- ~magent-tools.el~ — canonical catalog of ~gptel-tool~ structs: read_file, write_file, edit_file, save_file_buffer, edit_buffer, apply_agent_edit, grep, glob, bash, emacs_read, emacs_eval, emacs_eval_live, read_tool_output, spawn_agent, send_agent_message, wait_agent, list_agents, close_agent, update_plan, web_search, web_open, web_find
 - ~magent-skills.el~ — Skill registry, built-in skills, file loading, inspection commands
 - ~magent-skill-manager.el~ — User-level skills.sh finder, safe copy installer, and permanent deletion
 - ~magent-capability.el~ — Capability definitions, resolution, and file-backed loading
@@ -194,6 +194,11 @@ cannot grant tool permission by presenting itself as a higher-priority prompt.
 
 Skills load from built-in ~skills/~, user ~~/.agents/skills/~ and ~~/.emacs.d/magent/skills/~, then project ~.agents/skills/~ and ~.magent/skills/~; later roots take precedence. The Codex-compatible minimum frontmatter is ~name~ plus ~description~, and omitted ~type~ defaults to ~instruction~. Known host-only fields such as ~license~, ~metadata~, and ~disable-model-invocation~ are accepted as passive metadata. ~magent-find-skill~, ~magent-install-skill~, and ~magent-delete-skill~ manage user-level skills only and never write to ~~/.agents/skills/~. A skill can also declare ~capability: true~ with resolver metadata such as ~modes~, ~features~, ~files~, ~prompt-keywords~, and ~disclosure~; Magent turns that metadata into a capability that activates the same skill. Automatic activation requires a word-bounded keyword hit as evidence of user intent; context-only matches remain suggested. Declared ~tools~ are enforced against the selected agent's exposed tools: incompatible automatic skills are downgraded, while an incompatible explicitly selected skill fails with a clear error. Agent-shell sessions expose an ~Automatic capabilities~ config option for disabling automatic resolution.
 
+Each skill may provide ~agents/openai.yaml~ with
+~policy.allow_implicit_invocation~. The default is ~true~. Setting it to
+~false~ keeps explicit invocation available and excludes the skill from
+automatic selection, including selection through a grouped capability.
+
 Keep the terms separate when adding or reviewing defaults:
 
 - Use an ~Action~ for executable trusted Elisp. It may be projected as a slash
@@ -201,12 +206,56 @@ Keep the terms separate when adding or reviewing defaults:
 - Use ~command~ for the frontend/protocol projection, not the domain object.
 - Use a ~skill~ for reusable instructions that can be selected explicitly or
   automatically. ~/$name~ is the ACP projection; it does not create an Action.
-- Use a ~capability~ when the skill should be selected automatically from live
-  context or prompt text.
-- Co-locate the capability metadata in ~SKILL.md~ when the capability only
-  exists to activate that same skill. Use standalone ~CAPABILITY.md~ only when
-  the trigger metadata is separate from a single skill or belongs to a scoped
-  project definition.
+- Put a skill's own activation rule in its ~SKILL.md~. Use ~activations.json~
+  for rules that select a group or override a trigger in a project.
+
+*** Shared Skill Activation Rules
+
+Each named rule lists the skill names selected together in one activation
+slot. Put an ~activations.json~ array at a user skill root, such as
+~~/.emacs.d/magent/skills/activations.json~, or at
+~.magent/skills/activations.json~ in a project.
+
+#+begin_example
+[
+  {
+    "name": "review-and-test",
+    "capability-skills": ["code-review", "test-workflow"],
+    "modes": ["prog-mode"],
+    "prompt-keywords": ["review and test"],
+    "disclosure": "active"
+  }
+]
+#+end_example
+
+Optional fields include ~title~, ~description~, ~family~, ~source~,
+~source-name~, ~features~, ~files~, ~risk~, and ~notes~. Named rules take
+precedence over embedded rules with the same name at that scope. Later user
+roots and later array entries win on name collisions. A project rule with
+the same name overrides a user rule in that project. Linked Skills are
+resolved in the request's scope and keep their own instructions and tool
+requirements. Use ~M-x magent-list-capabilities~ to inspect loaded rules and
+~M-x magent-reload-capabilities~ to reread them after editing.
+
+To migrate legacy ~CAPABILITY.md~ files, run the exporter from the Magent
+checkout with its dependencies installed. Convert one scope per run. Pass
+files sorted by path within each old directory and pass the directories in
+their configured order. Custom legacy filenames are accepted.
+
+#+begin_src sh
+emacs -Q --batch --eval '(package-initialize)' -L lisp \
+  --eval '(setq load-prefer-newer t)' \
+  -l scripts/migrate-capabilities.el -f magent-migrate-capabilities-batch \
+  -- /path/to/first/CAPABILITY.md /path/to/second/CAPABILITY.md \
+  > /tmp/magent-activations.json
+#+end_src
+
+After a successful export, install or merge the array in the corresponding
+~activations.json~. For user rules, choose the last configured user skill
+root to preserve their priority. For project rules, use that project's
+~.magent/skills/~. The exporter copies the Markdown body to ~notes~ and
+keeps the input files available for inspection. Magent loads the JSON array
+at runtime.
 
 ** Session Scoping
 
@@ -329,7 +378,7 @@ Look at ~test/magent-test.el~ to see how the codebase is tested. Tests mock ~gpt
 ** Tools, Skills & Capabilities
 - *magent-web.el* — Search provider registry, asynchronous HTTP and source snapshots
 - *magent-web-page.el* — HTML/text/PDF extraction, pagination and find
-- *magent-tools.el* — Canonical catalog of 19 ~gptel-tool~ implementations
+- *magent-tools.el* — Canonical catalog of ~gptel-tool~ implementations
 - *magent-tool-orchestrator.el* — Permission, approval, audit, and tool-call orchestration
 - *magent-approval.el* — User approval prompts for sensitive operations
 - *magent-file-loader.el* — Shared file-backed frontmatter parser
@@ -383,7 +432,7 @@ ACP conversion in ~magent-acp.el~, and agent-shell-specific behavior in
 *Approach carefully:* More specific patterns must come before less specific ones. Test with various glob patterns.
 
 ** 5. magent-tools.el (Medium Complexity)
-*Why it's complex:* 19 tool implementations have different side effects, process lifecycles, revision contracts, spill retention, child-agent state, and error handling. ~emacs_read~ uses the captured origin buffer; ~emacs_eval~ uses a disposable child process; ~emacs_eval_live~ deliberately crosses into the main process.
+*Why it's complex:* Tool implementations have different side effects, process lifecycles, revision contracts, spill retention, child-agent state, and error handling. ~emacs_read~ uses the captured origin buffer; ~emacs_eval~ uses a disposable child process; ~emacs_eval_live~ deliberately crosses into the main process.
 
 *Approach carefully:* Keep child-eval cleanup and host-owned timeout handling robust. Preserve once-only approval for both arbitrary eval tools, session isolation for spilled output, revision validation for writes, and parent/child request-context inheritance.
 
