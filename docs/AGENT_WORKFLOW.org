@@ -22,9 +22,9 @@ Codex exposes a thread event stream at the SDK/app-server boundary:
 Magent keeps the same workflow boundary, adapted to Emacs:
 
 - Provider transport still goes through ~gptel-request~.
-- The Magent loop owns tool dispatch, continuation outcomes, abort, and
-  Emacs UI rendering. The turn layer follows Codex-style continuation:
-  tool output drives the next sampling request, while assistant completion
+- The Magent loop handles tools, continuation, and cancellation. It emits
+  events for the frontend to render. The turn layer follows Codex-style continuation.
+  Tool output drives the next sampling request, while assistant completion
   ends the turn; missing final assistant text fails ordinary agent turns.
 - No Codex sandbox, seatbelt, bubblewrap, or shell isolation parity is
   introduced.
@@ -196,9 +196,10 @@ letting later queued user submissions leak into the active model request.
 
 * UI Projection
 
-The supported frontend is agent-shell.  ~magent-agent-shell.el~ creates an
-in-process ACP client implemented by ~magent-acp.el~.  ACP session/prompt
-requests dispatch registered slash commands through ~magent-action.el~ and
+Both ~agent-shell~ and ~agent-chat~ use the in-process ACP client created by
+~magent-acp-make-client~. The agent-shell configuration is in
+~magent-agent-shell.el~. Agent Chat supplies its own configuration.
+ACP ~session/prompt~ requests dispatch registered slash commands through ~magent-action.el~ and
 submit ordinary prompts directly to ~magent-runtime-api.el~.  They stay pending
 until the corresponding command invocation or ordinary runtime turn completes,
 fails, or is cancelled.  Command-owned turns and workflow steps use the same
@@ -210,18 +211,19 @@ turns in submission order. Independent sessions can run concurrently, even
 in the same project. Cancelling an ACP session aborts its active turn and
 removes its queued turns. Other sessions continue processing their queues.
 
-This agent-shell + ACP path is the complete conversational UI projection and
-slash-command surface.  Explicit ~M-x~ wrappers enter the same
-~magent-action~ invocation lifecycle without creating another conversation
-frontend. Shared runtime behavior remains frontend-neutral.
+Cancellation applies to submissions Magent has received. If agent-chat
+has queued drafts locally, ~M-x agent-chat-interrupt~ pauses their delivery.
+Those drafts remain in agent-chat.
+
+Both frontends use the same slash commands. Explicit ~M-x~ wrappers enter
+the same ~magent-action~ invocation lifecycle.
 
 * Codex Differences Still Preserved
 
 Magent intentionally still differs from Codex in these loop-adjacent
 areas:
 
-- UI is Emacs-native: supported interaction is agent-shell through an
-  in-process ACP client.
+- Both conversational frontends run inside Emacs and use in-process ACP.
 - Provider streaming is normalized behind ~magent-sampling-gptel.el~, but
   transport remains gptel.
 - Codex core runs a turn as a multi-sampling loop where pending user

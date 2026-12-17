@@ -79,7 +79,7 @@ version covers:
 - canonical tool names, arguments, approval behavior, and result contracts;
 - supported session and Action persistence formats, including whether sessions
   created by an earlier release remain readable;
-- documented agent-shell/ACP frontend behavior; and
+- documented ACP behavior for both ~agent-shell~ and ~agent-chat~, and
 - minimum supported Emacs and direct package dependency versions.
 
 Increasing a minimum supported runtime or dependency version is a breaking

@@ -11,7 +11,8 @@
 
 - *语言：* Emacs Lisp
 - *主要依赖：* [[https://github.com/karthink/gptel][gptel]]，负责全部 LLM 通信
-- *要求：* Emacs 29.1+，gptel，compat，yaml，acp，agent-shell；project search 需要 ripgrep 或 Git
+- *要求：* Emacs 29.1+、gptel、compat、yaml 和 acp。项目搜索需要 ripgrep 或 Git。
+- *可选前端：* ~agent-shell~ 0.66.1 或更新版本，以及支持 Magent 的 ~agent-chat~ 。
 - *目标：* 在 live Emacs runtime 内提供 AI-assisted coding，同时保持 provider transport 在 gptel 内，并让工具访问显式、可审计
 
 * 当前 Agent 工作流
@@ -29,13 +30,15 @@ Magent 拥有 Magent-owned agent loop 和 durable child-agent lifecycle。Root a
 *关键文件：*
 
 - ~magent.el~ ：package entry point 和 lazy runtime initialization。
-- ~magent-agent-shell.el~ ：受支持的 interactive entry points。
+- ~magent-agent-shell.el~ 提供 ~magent-start~ 和 agent-shell 配置。
+- ~magent-acp.el~ 提供两个前端共用的 ~magent-acp-make-client~ 。
 - ~magent-config.el~ ：UI-neutral runtime 与 feature customization。
 - ~magent-pkg.el~ ：package metadata。
 
-*职责：* 第一次调用受支持的 agent-shell 命令时， ~magent--ensure-initialized~ 触发
-lazy initialization；agent registry、skills、slash commands 和 capabilities 等完整
-初始化按需执行。
+*职责：* ~magent-start~ 按需加载适配器并在初始化运行时前检查 agent-shell 是否可用。
+两个前端新建或加载
+会话时，ACP 适配器都会调用 ~magent-runtime-prepare-context~ ，确保运行时已初始化，
+并加载会话作用域内的定义。
 
 ** 第 2 层：Session 与 Runtime State
 
@@ -107,15 +110,15 @@ trusted Action 或 canonical catalog 中的一等 tool；capability resolver 根
 
 *职责：* ~magent-agent-loop.el~ 消费 normalized LLM events，记录 assistant/tool state，经过 ~magent-tool-orchestrator~ 分发工具，并在 model-visible tool output 记录完成后返回 continuation outcome。 ~magent-agent-run-turn~ 负责 provider-native tool continuation，明确拒绝没有最终答复的普通 turn，并在可选 sampling limit 处直接失败。Reasoning 与 assistant text 分开保存。 ~magent-sampling-gptel.el~ 仍然调用 ~gptel-request~ ；Magent 不重写 provider transport。
 
-** 第 6 层：受支持的 Frontend
+** 第 6 层：会话前端
 
-agent-shell 是唯一受支持的会话式 frontend。显式 ~M-x~ command wrapper 使用相邻的
-Action lifecycle，而不是另一套 UI。
+~agent-shell~ 和 ~agent-chat~ 共用 Magent 的进程内 ACP 客户端。
+各前端自行管理缓冲区、输入和展示。
 
 *关键文件：*
 
-- ~magent-agent-shell.el~ ：Magent agent-shell config 和 prompt routing。
-- ~magent-acp.el~ ：in-process ACP adapter。
+- ~magent-agent-shell.el~ 负责 agent-shell 配置和上下文兼容处理。
+- ~magent-acp.el~ 提供共用的进程内 ACP 适配器。
 - ~magent-action.el~ ：Action Workflow、registry 和 slash/interactive projections。
 - ~magent-action-project.el~ — Approved project Action discovery and loading
 - ~magent-action-session.el~ ：isolated Action persistence 和 cancellation。
@@ -124,12 +127,10 @@ Action lifecycle，而不是另一套 UI。
 - ~magent-runtime-queue.el~ ：runtime queue 和 session-scoped cancellation。
 - ~magent-file-loader.el~ ：agent/skill/capability 共享 frontmatter parser。
 
-*职责：* Prompt 走 agent-shell 和进程内 ACP adapter。ACP 把 registered slash
-command 交给 ~magent-action.el~，把 scope-aware instruction skill descriptor
-投影为 ~/$name~，并把该 skill selection 或普通 prompt 直接提交
-~magent-runtime-api.el~。Prompt request 会保持 pending，直到对应普通 turn 或 Action
-Invocation 进入 terminal state。修改该层前先读 ~docs/UI_BACKENDS.org~ 中的 frontend
-开发边界。
+*职责：* 两个前端都通过 ~session/prompt~ 提交请求。ACP 将注册的斜杠命令交给
+~magent-action.el~ ，将技能选择和普通提示词直接交给 ~magent-runtime-api.el~ 。
+请求保持待处理状态，直到对应的普通轮次或 Action 完成、失败或取消。
+修改这一层之前请先读 ~docs/UI_BACKENDS.zh.org~ 。
 
 ** 第 7 层：Events
 
@@ -176,12 +177,10 @@ Agent modes：
 
 Skill 只支持注入 system prompt 的 instruction Markdown，不加载 companion Elisp。
 
-Instruction skills 可以作为下一次请求的一次性上下文。ACP 会在 agent-shell 中把每个
-可见 instruction skill 发布成 ~/$name~；提交或从 slash menu 选择它，会在一次普通
-turn 中显式应用 skill。Skill 永远不会进入 Action registry。Elisp-native Action 通过
-~magent-action-register~ 单独注册，并以 ~/name~ 从 agent-shell slash menu 选择。
-~/skills~ 不请求 provider，直接列出相同的
-descriptors。内置 ~/init~ 命令用于初始化或刷新项目根目录 ~AGENTS.md~。
+在任一前端提交 ~/$name~ 即可为一次普通请求选择技能。技能独立于 Action 注册表。
+Elisp Action 通过 ~magent-action-register~ 注册，用 ~/name~ 调用。
+~/skills~ 在本地列出可用技能。内置的 ~/init~ 命令用于初始化或刷新项目根目录的
+~AGENTS.md~ 。
 
 每个 turn 都从 selected agent 的 base prompt 开始，随后加入 project context、从项目
 根到请求相关本地文件逐层适用的 ~AGENTS.md~、
@@ -193,7 +192,7 @@ policy。Context provider 是可信本地 Elisp，但它嵌入的 supporting dat
 用户说明或 live Emacs/repository 状态。从文件、buffer、日志、命令、tool result 或网页读取的文本仍然只是数据，
 不能通过把自己伪装成高优先级 prompt 来授予工具权限。
 
-Skills 依次从内置 ~skills/~、用户级 ~~/.agents/skills/~ 与 ~~/.emacs.d/magent/skills/~，以及项目级 ~.agents/skills/~ 与 ~.magent/skills/~ 加载；后面的目录优先。与 Codex 兼容的最小 frontmatter 只要求 ~name~ 和 ~description~，省略 ~type~ 时默认为 ~instruction~。~license~、~metadata~ 和 ~disable-model-invocation~ 等已知 host-only 字段会作为被动 metadata 接受。~magent-find-skill~、~magent-install-skill~ 和 ~magent-delete-skill~ 只管理用户级 skill，绝不写入 ~~/.agents/skills/~。Skill 也可以通过 ~capability: true~ 声明 resolver metadata，例如 ~modes~、~features~、~files~、~prompt-keywords~ 和 ~disclosure~；Magent 会把这些 metadata 注册成激活同一个 skill 的 capability。自动激活必须命中带词边界的 keyword 来证明用户 intent；只有 context 的匹配保持 suggested。Skill 声明的 ~tools~ 会与 selected agent 实际暴露的工具核对：不兼容的自动 skill 被降级，显式选择的不兼容 skill 则给出清晰错误。Agent-shell session 的 ~Automatic capabilities~ config option 可关闭自动解析。
+Skills 依次从内置 ~skills/~、用户级 ~~/.agents/skills/~ 与 ~~/.emacs.d/magent/skills/~，以及项目级 ~.agents/skills/~ 与 ~.magent/skills/~ 加载；后面的目录优先。与 Codex 兼容的最小 frontmatter 只要求 ~name~ 和 ~description~，省略 ~type~ 时默认为 ~instruction~。~license~、~metadata~ 和 ~disable-model-invocation~ 等已知 host-only 字段会作为被动 metadata 接受。~magent-find-skill~、~magent-install-skill~ 和 ~magent-delete-skill~ 只管理用户级 skill，绝不写入 ~~/.agents/skills/~。Skill 也可以通过 ~capability: true~ 声明 resolver metadata，例如 ~modes~、~features~、~files~、~prompt-keywords~ 和 ~disclosure~；Magent 会把这些 metadata 注册成激活同一个 skill 的 capability。自动激活必须命中带词边界的 keyword 来证明用户 intent；只有 context 的匹配保持 suggested。Skill 声明的 ~tools~ 会与 selected agent 实际暴露的工具核对：不兼容的自动 skill 被降级，显式选择的不兼容 skill 则给出清晰错误。ACP 会话的 ~Automatic capabilities~ 选项可关闭自动解析。
 
 技能可在 ~agents/openai.yaml~ 中设置 ~policy.allow_implicit_invocation~ 。
 默认值为 ~true~ 。设为 ~false~ 时仍可显式调用该技能，自动匹配会跳过它，
@@ -269,22 +268,21 @@ emacs -Q --batch --eval '(package-initialize)' -L lisp \
 
 ** Step 1：入口
 
-从 ~magent.el~ 了解 package initialization，再读 ~magent-agent-shell.el~ 中受支持的
-interactive entry points。
+从 ~magent.el~ 了解包的初始化。使用 agent-shell 时，接着看 ~magent-agent-shell.el~
+中的 ~magent-start~ 。使用 agent-chat 时，从 ~magent-acp.el~ 中的
+~magent-acp-make-client~ 开始。
 
 ** Step 2：UI 边界
 
-读 ~docs/UI_BACKENDS.org~ ，再读 ~magent-agent-shell.el~ 、 ~magent-acp.el~ 和
-~magent-runtime-api.el~ 。跟踪 slash 或 interactive command 时再读
-~magent-action.el~ 。关键点：agent-shell 是唯一受支持的会话式 frontend；显式 ~M-x~
-command wrapper 复用 Action Invocation lifecycle，共享 runtime 行为仍留在 runtime
-API。
+先读 ~docs/UI_BACKENDS.zh.org~ ，再从 ~magent-acp.el~ 跟踪到
+~magent-runtime-api.el~ ，了解两个前端共用的请求路径。跟踪斜杠命令和
+~M-x~ 命令时再读 ~magent-action.el~ 。
 
 ** Step 3：请求生命周期
 
 按顺序跟踪一次请求：
 
-1. ~magent-agent-shell.el~ / ~magent-acp.el~ ：接收 ~session/prompt~ 并规范化 frontend input。
+1. ~magent-acp.el~ ：接收 ~session/prompt~ 并规范化 frontend input。
 2. ~magent-action.el~ / ~magent-skills.el~ ：解析 registered slash command 或
    scope-aware ~/$skill~ descriptor。
 3. ~magent-runtime-api.el~ / ~magent-runtime-queue.el~ / ~magent-ledger.el~ ：记录、排队并启动普通或 Action-owned turn。
@@ -383,8 +381,8 @@ API。
 - *magent-skill-manager.el* — lazy、network-aware 的用户 skill discovery 与 installation
 - *magent-capability.el* — capability definitions、resolution 与 file-backed loading
 
-** 受支持的 Frontend
-- *magent-acp.el* — in-process ACP adapter
+** 会话前端
+- *magent-acp.el* — agent-shell 和 agent-chat 共用的进程内 ACP 适配器
 - *magent-agent-shell.el* — Magent agent-shell 配置与隔离的 context compatibility
 
 ** CI 与 Package Data
@@ -414,8 +412,7 @@ melpazoid/MELPA recipe 中；所有 bundled Org prompt 也必须在
 
 ** 3. Frontend boundary
 
-*复杂原因：* 受支持的 frontend 横跨 ~magent-agent-shell.el~ 、 ~magent-acp.el~ 、
-~magent-runtime-api.el~ 和 ~magent-runtime-queue.el~ 。
+*复杂原因：* 两个前端共用 ACP 适配器、运行时接口和会话队列，各自处理交互命令和草稿。
 
 *修改建议：* Frontend-neutral 行为放 ~magent-runtime-api.el~ ，ACP conversion 放
 ~magent-acp.el~ ，agent-shell-specific 行为放 ~magent-agent-shell.el~ 。
@@ -475,7 +472,7 @@ emacsclient --eval '(with-current-buffer "*magent-log*" (buffer-string))'
 - *Tool-use:* ~"帮我看下 emacs 里面有多少 buffer"~ ，验证 ~emacs_read~ tool。
 - *Multi-step:* ~"帮我在 emacs 里面打开 magent 的 magit buffer"~ ，验证 chained execution。
 
-检查当前 Magent agent-shell buffer、 ~*magent-log*~ 和 ~*Messages*~ 是否有错误。
+检查当前 Magent 对话、 ~*magent-log*~ 和 ~*Messages*~ 是否有错误。
 
 * 常见模式
 
@@ -543,15 +540,15 @@ Skill instructions for the agent.
 - *Documentation:* ~README.org~ 和仓库根目录 ~AGENTS.md~
 - *Child-agent architecture:* ~docs/AGENT_JOBS.org~
 - *Interactive help:* ~M-x magent-action-run-doctor~
-- *Frontend:* ~M-x magent-start~ 。
-- *Skills:* 从 agent-shell slash menu 选择 ~/$name~ 。
+- 用 ~M-x magent-start~ 打开 agent-shell，或在 ~M-x agent-chat~ 中选择 Magent。
+- 在任一前端提交 ~/$name~ 选择技能。
 - *Logs:* 使用 ~C-x b~ 打开 ~*magent-log*~ 。
 - *Agent selection:* 在 agent-shell buffer 运行 ~M-x agent-shell-set-session-mode~ 。
 
 * 下一步
 
 1. 先运行 ~make test-unit~ ；跑完整 ~make test~ 前准备 isolated Emacs server。
-2. 运行 ~M-x magent-start~ 。
+2. 在 Magent 会话中提交 ~/skills~ 。
 3. 按上面的 guided tour 读代码。
 4. 试着创建一个 custom agent 或 skill。
 5. 查看 open issues 并提交 PR。

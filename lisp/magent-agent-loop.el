@@ -358,15 +358,9 @@ across Magent's own serial tool queue without claiming OS-level isolation."
     (let* ((index (plist-get identity :file-arg-index))
            (expected (plist-get identity :canonical-resource))
            (value (and (integerp index) (nth index fn-args)))
-           (project-root
-            (or (and request-context
-                     (magent-request-context-project-root request-context))
-                (and request-context
-                     (let ((scope (magent-request-context-scope request-context)))
-                       (and (stringp scope) scope)))))
            (actual
             (condition-case nil
-                (magent-tools-canonical-resource-path value project-root)
+                (magent-tool-orchestrator--canonical-resource value request-context)
               (error nil))))
       (unless (and (stringp expected) (equal actual expected))
         (magent-tool-result-create

@@ -193,10 +193,9 @@ variables explicitly, such as ~GPTEL_DIR~, ~COMPAT_DIR~, or
 - If a tool continuation hangs after the first tool result, inspect ~/tmp/magent-live-trace.el~. A ~gptel-curl-get-args :event enter~ with no matching ~:event leave~ usually means gptel hit a serialization error before curl started. Check tool-call names, tool args, and assistant ~tool_calls~ history for Lisp symbols or non-JSON-safe values.
 - If the first provider request emits a tool call but the second request never starts, check whether Magent recorded the tool result in the session and rebuilt the continuation prompt via ~magent-agent-loop-request-for-current-session~.
 - If the continuation completes without assistant text, inspect the turn result for ~(:reason empty-completion)~. Magent does not issue a recovery request; reasoning-only content remains separate from assistant text.
-- If the second request completes but agent-shell omits the final assistant
-  text, remember that tool-enabled requests may be non-streaming. A
-  non-streaming string callback can be the final completion, not a text delta;
-  verify the ACP observer emitted the corresponding agent-shell update.
+- If either frontend omits the final assistant text after the second request,
+  check whether the ACP observer sent the final ~agent_message_chunk~.
+  A non-streaming string callback can carry the complete answer.
 - If a live smoke test passes in direct ~emacsclient~ but ~make test-live-smoke~ fails, confirm ~EMACSCLIENT="emacsclient -s magent-live-test"~ is set. The Makefile default may target the main Emacs server.
 - If a test unexpectedly loads an older Magent, check ~load-history~, ~load-path~ ordering, and ~.elc~ files. ~test/magent-live-test.el~ uses source loading with ~nosuffix~; keep that behavior when adding files to the live reload list.
 
@@ -244,7 +243,7 @@ Expected final status files include ~:status passed~, ~:repo-source~ paths under
 *Diagnosis:*
 1. Check ~*magent-log*~ for error details
 2. Verify tool is enabled: ~magent-enable-tools~
-3. Run ~M-x magent-list-agents~ and verify the current agent-shell session mode.
+3. Run ~M-x magent-list-agents~ and check the agent selected for this session.
 
 *Solution:*
 - For bash: Verify Bash is installed and ~magent-bash-program~ resolves to it.
@@ -309,7 +308,7 @@ calls ~kill-emacs~.
 *Diagnosis:*
 1. Check whether the code path uses the lifecycle tools: ~spawn_agent~, ~send_agent_message~, ~wait_agent~, ~list_agents~, and ~close_agent~.
 2. Review ~docs/AGENT_JOBS.org~ for the child-agent/job lifecycle contract.
-3. Inspect compact child-agent updates in the agent-shell buffer and verify the
+3. Inspect child-job tool updates in the conversation and verify the
    persisted ~agent-jobs~ data in the parent session.
 4. Check ~*magent-log*~ for nested request or tool-call errors.
 5. After resume, confirm the parent session still has the expected job metadata in ~agent-jobs~.
@@ -322,8 +321,8 @@ calls ~kill-emacs~.
 *Problem:* Tool execution blocked by permissions.
 
 *Diagnosis:*
-Run ~M-x magent-list-agents~ to inspect agent profiles and verify the current
-agent-shell session mode.
+Check the active agent's permissions with ~/authority~ in either frontend.
+Use ~M-x magent-list-agents~ to inspect agent profiles.
 
 *Solution:*
 - Temporarily bypass: ~M-x magent-toggle-bypass-permission~
@@ -349,7 +348,28 @@ magent-session-directory  ; Default: ~/.emacs.d/magent/sessions/
 (make-directory magent-session-directory t)
 #+end_src
 
-** Agent-shell Issues
+** Frontend Issues
+
+*** ~M-x magent-start~ asks me to install agent-shell
+
+Magent installs without either frontend. For this command, install
+~agent-shell~ 0.66.1+ with ~M-x package-install~. If you use only agent-chat,
+select Magent there and remove any unconditional calls to
+~magent-agent-shell-ensure-config~ from your init file.
+
+*** Agent Chat opens a different backend
+
+~M-x agent-chat~ can reuse a conversation in the current project.
+Run ~C-u M-x agent-chat-new~ and choose Magent. If Magent is missing, check
+that Magent is installed and that ~agent-chat-agents~ includes its Magent
+entry. ~magent-agent-shell-ensure-config~ registers Magent only with
+agent-shell. ~M-x magent-start~ always opens agent-shell.
+
+*** A saved conversation is missing in Agent Chat
+
+Open a file in the original project and run ~M-x agent-chat-load-session~
+in a Magent conversation for that project. Magent lists sessions by scope.
+Outside a project, use the same remote directory for TRAMP sessions.
 
 *** Agent-shell buffer not updating
 *Problem:* Streaming appears stuck.
@@ -369,9 +389,9 @@ magent-session-directory  ; Default: ~/.emacs.d/magent/sessions/
 *Problem:* Response appears character-by-character.
 
 *Solution:*
-- Confirm that the installed agent-shell version satisfies README requirements.
-- Reproduce in a fresh ~M-x magent-start~ buffer and inspect
-  ~*Messages*~ and ~*magent-log*~ for update or rendering errors.
+- Check the package requirements in the README.
+- Reproduce in a new session with ~M-x magent-start~ or ~C-u M-x agent-chat-new~.
+  Inspect ~*Messages*~ and ~*magent-log*~ for update or rendering errors.
 
 *** High memory usage
 *Problem:* Emacs memory grows over time.
@@ -383,8 +403,8 @@ magent-session-directory  ; Default: ~/.emacs.d/magent/sessions/
 
 #+end_src
 
-Start another shell with ~M-x magent-start~ and select a new session
-when the current session no longer needs to be retained in the active buffer.
+To work in a new session, use ~M-x magent-start~ and select a new session
+in agent-shell, or use ~M-x agent-chat-new~ in a Magent chat.
 
 * Diagnostic Commands
 

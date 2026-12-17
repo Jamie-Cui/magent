@@ -100,15 +100,18 @@ whole so a subsequent line-based request always makes progress.")
   (and magent-tools--request-context
        (magent-request-context-origin-buffer-name magent-tools--request-context)))
 
-(defun magent-tools--request-project-root ()
-  "Return the current tool request's inherited project root."
-  (or (and magent-tools--request-context
-           (magent-request-context-project-root magent-tools--request-context))
-      (and magent-tools--request-context
-           (let ((scope (magent-request-context-scope
-                         magent-tools--request-context)))
-             (and (stringp scope) scope)))
-      (magent-project-root)))
+(defun magent-tools--working-directory (&optional context)
+  "Return the execution directory for CONTEXT or the current tool request.
+Prefer the directory captured at submission, even for deferred tools.
+The project root remains the base for project-relative permission rules."
+  (let ((request (or context magent-tools--request-context)))
+    (or (and request
+             (or (plist-get (magent-request-context-origin-context request)
+                            :working-directory)
+                 (magent-request-context-project-root request)
+                 (let ((scope (magent-request-context-scope request)))
+                   (and (stringp scope) scope))))
+        (magent-project-root))))
 
 (defun magent-tools--local-process-directory ()
   "Return the directory used to start Magent-owned local processes.
@@ -158,13 +161,13 @@ the matching file-name handler."
 (defun magent-tools-canonical-resource-path (path &optional project-root)
   "Return the canonical absolute resource path for PATH.
 Expands ~ and environment variables first, then resolves relative paths
-against PROJECT-ROOT or the current tool request's project root.  Permission
+against PROJECT-ROOT or the current tool's working directory.  Permission
 resolution and tool I/O both use this function so they cannot disagree about
 absolute versus project-relative spellings of the same resource."
   (unless (stringp path)
     (error "Resource path must be a string (got %S)" path))
   (let* ((path (substitute-in-file-name path))
-         (root (or project-root (magent-tools--request-project-root)))
+         (root (or project-root (magent-tools--working-directory)))
          (canonical-root (and root (file-truename (expand-file-name root))))
          (expanded (if (file-name-absolute-p path)
                        (expand-file-name path)
@@ -616,7 +619,7 @@ CALLBACK is called with matching lines or error message."
                   (if directory-p
                       (file-name-as-directory resolved)
                     (or (file-name-directory resolved)
-                        (magent-tools--request-project-root))))
+                        (magent-tools--working-directory))))
                  (default-directory search-directory)
                  (target (if directory-p "." (file-name-nondirectory resolved)))
                  (limit (max 1 magent-grep-max-matches))
@@ -756,7 +759,7 @@ and bounded by `magent-glob-max-results' and
              (search-root (if (file-directory-p resolved)
                               resolved
                             (or (file-name-directory resolved)
-                                (magent-tools--request-project-root))))
+                                (magent-tools--working-directory))))
              (normalized-pattern
               (string-remove-prefix "./" (subst-char-in-string ?\\ ?/ pattern)))
              (regexp (magent-permission-glob-to-regexp normalized-pattern))
@@ -1013,7 +1016,7 @@ Require EXPECTED-REVISION to match before editing and report via CALLBACK."
                   (process-environment (copy-sequence process-environment)))
               (setenv "MAGENT_EVAL_INPUT" input-file)
               (setenv "MAGENT_EVAL_PROJECT_ROOT"
-                      (magent-tools--request-project-root))
+                      (magent-tools--working-directory))
               (setq process
                     (make-process
                      :name "magent-emacs-eval"
@@ -1321,7 +1324,7 @@ Evaluation runs in the user's context buffer when known
             (default-directory
              (or (and buffer
                       (buffer-local-value 'default-directory buffer))
-                 (magent-tools--request-project-root)
+                 (magent-tools--working-directory)
                  default-directory))
             (project (project-current nil default-directory)))
        (unless project
@@ -1482,7 +1485,7 @@ result containing combined stdout and stderr plus the process exit status."
              (magent-tools--bash-failure
               "Error: magent-bash-timeout must be a positive number.")))
    (t
-    (let* ((directory (magent-tools--request-project-root))
+    (let* ((directory (magent-tools--working-directory))
            (bash-program (magent-tools--bash-executable directory)))
       (if (not bash-program)
           (funcall callback
@@ -1871,7 +1874,9 @@ When IDS is nil, return all jobs in chronological creation order."
     (user-error "The Codex executor is disabled"))
   (let* ((metadata (magent-agent-job-metadata job))
          (root (or (and parent-context
-                        (magent-request-context-project-root parent-context))
+                        (plist-get (magent-request-context-origin-context parent-context)
+                                   :working-directory))
+                   (and parent-context (magent-request-context-project-root parent-context))
                    (magent-session-canonical-scope parent-scope)))
          (directory (and (stringp root)
                          (file-name-as-directory (file-truename root))))
@@ -2164,7 +2169,7 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
              (metadata (and job (magent-agent-job-metadata job)))
              (base (alist-get 'codex-edit-base metadata))
              (proposal (alist-get 'codex-edit-proposal metadata))
-             (root (magent-tools--request-project-root))
+             (root (magent-tools--working-directory))
              (file (magent-tools--resolve-path path)))
         (unless (and job (eq (magent-agent-job-status job) 'completed)
                      proposal (not (eq (alist-get 'codex-edit-applied metadata) t)))

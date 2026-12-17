@@ -443,8 +443,6 @@ def prepare_elpa_bundle(source: Path, output: Path) -> Path:
         "gptel",
         "transient",
         "acp",
-        "shell-maker",
-        "agent-shell",
         "cond-let",
         "compat",
         "yaml",
@@ -463,7 +461,7 @@ def prepare_elpa_bundle(source: Path, output: Path) -> Path:
             selected[package] = candidates[-1]
         else:
             missing.append(package)
-    if any(package in missing for package in ("gptel", "acp", "agent-shell", "yaml")):
+    if any(package in missing for package in ("gptel", "acp", "yaml")):
         raise ConfigurationError(
             "required packages missing from ELPA source: " + ", ".join(missing)
         )

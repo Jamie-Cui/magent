@@ -6,8 +6,8 @@
 
 Magent 把同一个 Action registry 投影为两类用户可见的 command 入口：
 
-- *Slash commands* 在当前 agent-shell 对话中调用 Elisp-native Action；大多数
-  内置 prompt Action 声明一次普通 agent turn。
+- 在 ~agent-shell~ 和 ~agent-chat~ 中均可用斜杠命令调用 Elisp Action。
+  大部分内置提示词 Action 会启动一轮普通请求。
 - *Interactive commands* 是选择了 interactive exposure 的 Action spec 对应的
   ~M-x~ wrapper。
 
@@ -28,7 +28,8 @@ Action registry 和活动 ACP command menu 会立即刷新；已经开始的 Act
 
 * Slash Commands
 
-在 Magent agent-shell buffer 中把 slash command 作为 prompt 输入：
+在 Magent 对话中输入斜杠命令。在 agent-shell 中按 ~RET~ 提交，在 agent-chat
+的草稿窗口用 ~M-x agent-chat-submit~ 提交。
 
 #+begin_example
 /review
@@ -68,13 +69,12 @@ instruction skill；skill 不存在或在当前 scope 不可用时，会在提�
 ** ~/compact~
 
 使用隐藏且不带 tools 的 compaction agent 生成续接摘要。成功后，后续 turn 会复用
-该摘要而不是更早的模型上下文；当前 agent-shell buffer 中的可见 transcript 仍然
-保留。Compaction 失败时不会改变之前的上下文。
+该摘要，前端仍保留可见的对话记录。压缩失败时，原有上下文保持不变。
 
 ** ~/authority~
 
-这是仅供聊天调用的 Action：在 agent-shell 中输入 ~/authority~。
-它不会出现在 ~M-x magent-action~ 中。
+在任一前端提交 ~/authority~ 即可。该 Action 只能通过斜杠命令调用，
+不会出现在 ~M-x magent-action~ 中。
 
 返回当前 session agent 的有效 catalog view。每一行显示 permission key、最终
 decision、tool 是否暴露、rule 或 session override 来源、resource sub-rules、
@@ -128,9 +128,8 @@ bug、regression、不安全的边界情况和缺失测试，并按严重程度�
 
 ** 其他调用方式与扩展
 
-agent-shell 会展示已注册 slash command，并运行选中的 ~/name~ 输入。内置单 turn
-prompt Action 是 ~magent-action-builtins.el~ 中的数据项；第三方包使用
-相同的公开 Action API：
+Magent 通过 ACP 向两个前端发布已注册的斜杠命令。内置单轮提示词 Action 定义在
+~magent-action-builtins.el~ 中。第三方包也可以使用相同的公开 Action API。
 
 #+begin_src emacs-lisp
 (require 'magent-action)
@@ -152,8 +151,7 @@ prompt Action 是 ~magent-action-builtins.el~ 中的数据项；第三方包使�
          "Review the staged changes in these files:\n%s"
          changed-files)
       :buffers
-      '(agent-shell-mode
-        (magit-status-mode :required-p nil)
+      '((magit-status-mode :required-p nil)
         ("^\\*Warnings\\*" :regexp t
          :required-p nil :project-only-p nil)
         (my-magent-review-buffer-p :predicate t :required-p nil))
@@ -294,7 +292,7 @@ Agent 和 Answer Step 使用 runtime FIFO。Process 和 callback Step 仍由 Inv
 可以重叠。项目本地 Markdown 不会获得受信任 Workflow 的执行权限。
 
 ACP 会把当前 runtime session 精确 scope 内可见的每个 instruction skill 发布成
-~$name~，agent-shell 将其显示为 ~/$name~。提交 ~/$name 可选说明~ 时，原始文本仍
+~$name~ 。在任一前端提交 ~/$name 可选说明~ 时，原始文本仍
 作为普通 user turn 保存，同时该 skill 会被显式选择到本次 turn；它不会创建 Action
 Invocation。Tool-type skill 不会投影。~/skills~ 使用相同的 scope-aware descriptor
 在本地列出 instruction skills，不联系 provider。Skill 永远不会投影进 Action registry。
@@ -424,5 +422,5 @@ buffer 中执行。可以在个人配置中绑定快捷键，例如：
 - 当任务属于当前 coding conversation，并需要复用其 agent、上下文和 transcript
   时，使用 slash command。
 - 当脱敏诊断需要独立 durable session 时，按当前 UI 选择 Doctor 的 slash 或 M-x 入口。
-- 对于不属于预定义工作流的自由请求，先使用 ~magent-start~ 进入 Magent，再使用
-  agent-shell 自带的 prompt 与 context command。
+- 要直接提问，用 ~M-x magent-start~ 打开 agent-shell，或在 ~M-x agent-chat~
+  中选择 Magent。可以用各自的前端命令添加上下文。

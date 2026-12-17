@@ -83,9 +83,9 @@ receive the following context from the parent request.
 
 * UI And Resume
 
-The supported agent-shell frontend renders compact child-agent lifecycle
-updates. Full child prompt, metadata, result/error, and transcript state remain
-persisted under the parent session's ~agent-jobs~ data.
+Magent sends compact child-job updates through ACP to agent-shell or
+agent-chat. The parent session's ~agent-jobs~ data stores the full prompt,
+metadata, result or error, and transcript.
 
 After reloading the parent session, use ~list_agents~ to find saved jobs and
 their results. Set ~include_closed~ to true to include closed or cancelled
@@ -144,7 +144,7 @@ This lifecycle intentionally preserves Magent's Emacs-native workflow:
 
 - live Emacs buffers
 - isolated ~emacs_eval~, trusted ~emacs_read~, and explicit ~emacs_eval_live~
-- agent-shell UI
+- ~agent-shell~ and ~agent-chat~ through the in-process ACP client
 - project-scoped sessions
 - gptel transport
 
