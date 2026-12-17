@@ -61,8 +61,7 @@
   (unless (stringp file-path)
     (error "Resource path must be a string"))
   (magent-tools-canonical-resource-path
-   file-path
-   (magent-tool-orchestrator--project-root request-context)))
+   file-path (magent-tools--working-directory request-context)))
 
 (defun magent-tool-orchestrator--call-audit
     (orchestrator tool-spec arg-values decision source)

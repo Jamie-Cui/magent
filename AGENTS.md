@@ -4,7 +4,7 @@ Guidance for agentic coding tools working with Magent.
 
 ## Boundaries
 
-- **Do not** implement Codex sandbox/seatbelt/bubblewrap/shell isolation. Preserve Emacs-native workflow (live buffers, isolated `emacs_eval`, explicit `emacs_eval_live`, agent-shell, project-scoped sessions, gptel transport).
+- **Do not** implement Codex sandbox/seatbelt/bubblewrap/shell isolation. Preserve Emacs-native workflow (live buffers, isolated `emacs_eval`, explicit `emacs_eval_live`, agent-shell and agent-chat, project-scoped sessions, gptel transport).
 - **Keep** `gptel-request` for provider/HTTP/SSE plumbing. Do not rewrite gptel integration.
 - **Child-agent tools**: `spawn_agent`, `send_agent_message`, `wait_agent`, `list_agents`, `close_agent` replaced the old `delegate` tool. Do not reintroduce a compatibility wrapper unless explicitly requested.
 - **Interrupted work**: Update relevant docs or task notes before stopping so progress is recoverable from git.
@@ -39,6 +39,8 @@ emacs -Q --batch -L lisp -L $(find ~/.emacs.d/elpa -maxdepth 1 -name 'gptel-*' -
 ## Testing
 
 ### Unit Tests
+
+`make test-unit` first runs `test/magent-no-frontend-test.el` in a fresh Emacs with only core dependencies. The main suite runs with the optional shell when installed. Real agent-shell tests require agent-shell 0.66.1+ and skip when absent.
 
 `test/magent-test.el` contains the main ERT suite;
 `test/magent-action-mode-line-test.el` covers the optional Action status UI;
@@ -84,7 +86,7 @@ After elisp code changes, test in the running Emacs via `emacsclient --eval`:
    - Non-tool: `"你好"` — verifies streaming text and assistant section
    - Tool-use: `"帮我看下 emacs 里面有多少 buffer"` — verifies `emacs_read` tool calling, UI rendering, Magent-owned loop
    - Multi-step: `"帮我在 emacs 里面打开 magent 的 magit buffer"` — verifies chained tool execution
-4. Check the active Magent agent-shell buffer, `*magent-log*`, and `*Messages*`
+4. Check the active Magent conversation in agent-shell or agent-chat, `*magent-log*`, and `*Messages*`
    for errors
 
 For real gptel/tool debugging, prefer an isolated server and the playbook in
@@ -97,7 +99,7 @@ For real gptel/tool debugging, prefer an isolated server and the playbook in
 
 ## Architecture
 
-Magent is an Emacs Lisp AI coding agent with a multi-agent architecture and permission-based tool access. Magent-owned turns use **gptel** for provider calls. Optional Codex child turns use the Codex ACP adapter. UI integration depends on `agent-shell` and `acp`; package requirements currently target Emacs 29.1+.
+Magent is an Emacs Lisp AI coding agent with a multi-agent architecture and permission-based tool access. Magent-owned turns use **gptel** for provider calls. Optional Codex child turns use the Codex ACP adapter. Magent requires Emacs 29.1+ and `acp`. Both `agent-shell` (0.66.1+) and `agent-chat` are optional. Keep their dependencies out of the core package and headless benchmark.
 
 ### Module Dependency Graph
 
@@ -143,7 +145,7 @@ magent.el (package entry point and lazy runtime bootstrap)
   ├─ magent-agent-registry.el    (scope-aware registry and project definitions)
   ├─ magent-agent-file.el        (loads custom agents from .magent/agent/*.md)
   ├─ magent-permission.el        (rule-based tool access control per agent)
-  ├─ magent-acp.el               (in-process ACP adapter for agent-shell)
+  ├─ magent-acp.el               (shared in-process ACP adapter for agent-shell and agent-chat)
   ├─ magent-agent-shell.el       (agent-shell config and isolated context compatibility)
   ├─ magent-file-loader.el       (shared file-backed definition loader and frontmatter parser)
   ├─ magent-skills.el            (scope-aware skill registry, definitions, and descriptors)
@@ -152,15 +154,15 @@ magent.el (package entry point and lazy runtime bootstrap)
 
 ### Core Flow
 
-1. **Entry point** (`magent.el`, `magent-agent-shell.el`): `magent.el` loads the package; supported interaction starts with the compatibility command `magent-start` or Magent selected from `agent-shell`. Static initialization is **lazy** — triggered on the first supported command.
+1. **Entry point** (`magent.el`, `magent-agent-shell.el`, `magent-acp.el`): `magent-start` autoloads the shell adapter and opens agent-shell. Users can also select Magent in `agent-shell` after registration or in `agent-chat` through its own agent list. Runtime initialization is lazy.
 
 2. **Runtime** (`magent-runtime.el`): Owns the ordered initialization pipeline for agents, skills, slash commands, and capabilities. Static bundled definitions load once. Project-local definitions under `.magent/` remain registered by canonical project scope; request paths resolve agents, skills, capabilities, and Actions against the runtime session's exact scope instead of unloading another project's definitions when the interactive context changes.
 
 3. **Actions** (`magent-action.el`, `magent-action-builtins.el`, `magent-action-session.el`, `magent-action-session-view.el`): Elisp-native Actions are registered through `magent-action-register`; slash commands and interactive commands are frontend projections. `:exposure` selects the projections; `:modes` restricts interactive buffer applicability. Project `.magent/actions/*.el` files load only after content-fingerprint approval. `:session-policy` selects the current conversation or an isolated durable Action session. One deep Action module owns the generator Workflow DSL, managed Step runtime, layered registry, and Invocation lifecycle. Trusted Elisp owns control flow while managed agent, Answer, argv process, and callback Steps provide asynchronous suspension, exact-submission cancellation, and ledger activity. Elisp feature dependencies are declared with `:requires`; an agent Step's `:tools` is its exact provider allowlist, while `:effort` and `:thinking` are frozen request-local sampling controls, and Actions have no project-workspace requirement. Definitions resolve by `core > project > user > package > builtin`, and core names are reserved. ACP resolves slash discovery and dispatch against each runtime session's exact scope. Terminal results are claimed before cleanup, and finalization errors remain terminal failures.
 
-4. **Isolated Actions** (`magent-action-session.el`, `magent-action-mode-line.el`, `magent-action-session-view.el`, `magent-action-builtin-doctor.el`): `/doctor` is one unified Action spec exposed through both agent-shell and `M-x magent-action-run-doctor`. `magent-action-enabled-builtins` controls its registration and refreshes frontend discovery after Custom changes. It creates isolated sessions under `magent-session-directory/actions`, preserves the current conversation, and can be inspected with `magent-action-list-sessions` or cancelled with `magent-action-cancel`. The optional `magent-action-mode-line-mode` displays global running/failed/completed counts and hover details without reading private invocation registries; terminal counts accumulate until `magent-action-mode-line-clear-results` clears them, the mode is disabled, or Emacs exits. The old `commands/` format is not read or migrated. Doctor uses trusted read-only probes, Magent-owned redaction, and one tool-free direct request outside the runtime queue. Custom probes are trusted Elisp, not sandboxed code. See `docs/DOCTOR.org`.
+4. **Isolated Actions** (`magent-action-session.el`, `magent-action-mode-line.el`, `magent-action-session-view.el`, `magent-action-builtin-doctor.el`): `/doctor` in either frontend and `M-x magent-action-run-doctor` use the same Action spec. `magent-action-enabled-builtins` controls its registration and refreshes frontend discovery after Custom changes. It creates isolated sessions under `magent-session-directory/actions`, preserves the current conversation, and can be inspected with `magent-action-list-sessions` or cancelled with `magent-action-cancel`. The optional `magent-action-mode-line-mode` displays global running/failed/completed counts and hover details without reading private invocation registries; terminal counts accumulate until `magent-action-mode-line-clear-results` clears them, the mode is disabled, or Emacs exits. The old `commands/` format is not read or migrated. Doctor uses trusted read-only probes, Magent-owned redaction, and one tool-free direct request outside the runtime queue. Custom probes are trusted Elisp, not sandboxed code. See `docs/DOCTOR.org`.
 
-5. **Supported frontend boundary** (`magent-agent-shell.el`, `magent-acp.el`, `magent-runtime-api.el`): `magent-agent-shell.el` supplies the agent-shell config, the sole compatibility command `magent-start`, and one isolated private context-compatibility block; it does not own buffer selection, prompt submission, queues, skills, Actions, busy-state recovery, or interruption. The config uses an in-process ACP client implemented by `magent-acp.el`. ACP routes registered slash input through `magent-action.el`, submits model turns through `magent-runtime-api.el`, and converts runtime observer events to ACP `session/update` messages. ACP prompt requests remain pending until the corresponding command invocation or ordinary Magent turn completes, fails, or is cancelled.
+5. **Supported frontend boundary** (`magent-agent-shell.el`, `magent-acp.el`, `magent-runtime-api.el`): `magent-agent-shell.el` supplies the agent-shell config, the sole compatibility command `magent-start`, and one isolated private context-compatibility block; it does not own buffer selection, prompt submission, queues, skills, Actions, busy-state recovery, or interruption. Both frontends create in-process clients with `magent-acp-make-client` from `magent-acp.el`. ACP routes registered slash input through `magent-action.el`, submits model turns through `magent-runtime-api.el`, and converts runtime observer events to ACP `session/update` messages. ACP prompt requests remain pending until the corresponding command invocation or ordinary Magent turn completes, fails, or is cancelled.
    - `magent-runtime-queue.el` owns per-session FIFO execution, concurrent sessions, and session-scoped cancellation
    - `magent-runtime-api.el` freezes one `magent-request-context` per submission before queueing; the queue stores only lifecycle state and that context
    - Runtime emits Magent-native observer events; ACP conversion is isolated in `magent-acp.el`
@@ -195,11 +197,11 @@ magent.el (package entry point and lazy runtime bootstrap)
   the adapter must mark transport failure before gptel cleanup advances the
   FSM, so partial tool calls cannot reach dispatch.
 
-- **Only supported frontend is agent-shell**: interactive use goes through `magent-agent-shell.el` and `magent-acp.el`.
+- **Supported frontends** include `agent-shell` and `agent-chat`. Both use the shared ACP adapter. Only agent-shell uses `magent-agent-shell.el`.
 - **Action projections are registry-driven**: keep invocation and precedence in `magent-action.el`; frontends discover and dispatch command projections through that public layer rather than private command tables.
 - **Actions own both projections**: keep slash discovery, interactive wrappers, isolated sessions, and lifecycle ownership in `magent-action`; do not add `/magent-*` local command tables to `magent-acp.el`.
 - **Doctor never receives general tools**: keep `magent-action-run-doctor` on the trusted probe plus one tool-free request path. Do not expose `emacs_eval`, shell, file tools, backend objects, credentials, environment variables, or raw provider logs through Doctor probes.
-- **Frontend code stays on the supported path**: keep UI-independent behavior in `magent-runtime-api.el`, ACP conversion in `magent-acp.el`, and agent-shell behavior in agent-shell itself. `magent-agent-shell.el` owns only Magent's config and the explicitly grouped context compatibility advices.
+- **Frontend code stays on the supported path**: keep UI-independent behavior in `magent-runtime-api.el`, ACP conversion in `magent-acp.el`, and interactive behavior in each frontend. `magent-agent-shell.el` owns only Magent's config and the explicitly grouped context compatibility advices.
 - **Core logging is UI-neutral**: `magent-log.el` dispatches formatted messages to sinks and falls back to `message` for warnings/errors when headless.
 - **Tool execution helpers live in `magent-agent-loop.el`**: serial queueing, abort cleanup, lifecycle event emission, and tool-result recording are all loop-owned; UI sinks own visible rendering. As with Codex, repeated tool use is steered by prompt/context rather than a hard `emacs_eval` call-count guard. Do not add hidden final-response recovery requests.
 - **Provider transport stays in gptel**: `magent-sampling-gptel.el` may use gptel private FSM details internally for one sampling request, but the Magent loop consumes only normalized events.
@@ -237,9 +239,11 @@ Key settings: `magent-default-agent` (`"build"`), `magent-enable-tools` (list of
 | Command | Action |
 |---------|--------|
 | `magent-start` | Start agent-shell with Magent's in-process ACP config |
+| `agent-shell` | Select Magent after calling `magent-agent-shell-ensure-config` |
+| `agent-chat` | Reuse a conversation or choose Magent when prompted |
+| `C-u M-x agent-chat-new` | Choose Magent for a fresh conversation |
 
-Use agent-shell's own commands, bindings, session options, mode selector, and
-slash menu for interaction. Skills use `/$name`; Actions use `/name`.
+Use each frontend's own commands, bindings, and session options. In either frontend, submit `/$name` to select a skill or `/name` to invoke an Action.
 
 ## Conventions
 

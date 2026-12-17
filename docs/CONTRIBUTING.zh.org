@@ -10,7 +10,7 @@
 Magent 的 Codex-style agent workflow alignment 已实现为 durable child-agent/job lifecycle。修改 agent lifecycle 行为前，请先阅读并更新 ~docs/AGENT_JOBS.org~ 。
 
 当前 lifecycle surface 是 ~spawn_agent~ 、 ~send_agent_message~ 、 ~wait_agent~ 、
-~list_agents~ 和 ~close_agent~ 。Agent-shell 渲染紧凑 lifecycle updates，完整状态持久化
+~list_agents~ 和 ~close_agent~ 。两个前端通过 ACP 接收简短的状态更新，完整状态持久化
 在 parent session 的 ~agent-jobs~ 数据中。Codex sandboxing、seatbelt、bubblewrap 和
 shell isolation parity 不在范围内。
 
@@ -23,9 +23,12 @@ shell isolation parity 不在范围内。
 - compat 30.1+
 - yaml 1.0+
 - acp 0.13.1+
-- agent-shell 0.66.1+
 - package-lint（仅开发时需要）
 - ripgrep 或 Git，用于 ~grep~ tool 测试；优先使用 ripgrep
+
+两个前端都可选。要运行完整的集成测试，请安装 ~agent-shell~ 0.66.1 或更新版本。
+缺少该包时，依赖真实 agent-shell 的测试会跳过。 ~make test-unit~ 总会先在一个
+不含这两个前端的独立 Emacs 进程中测试启动流程。
 
 ** 构建
 

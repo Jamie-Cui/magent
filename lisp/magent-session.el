@@ -303,9 +303,9 @@ while the mutable thread identity and journal start a new branch."
           (magent-thread-created-at thread) now
           (magent-thread-updated-at thread) now
           (magent-thread-metadata thread)
-          (list :source 'magent
-                :forked-from-session-id source-session-id
-                :session-metadata session-metadata)
+          (append (list :source 'magent :session-metadata session-metadata)
+                  (unless (equal source-session-id session-id)
+                    (list :forked-from-session-id source-session-id)))
           (magent-thread-journal thread) nil
           (magent-thread-journal-tail thread) nil
           (magent-thread-snapshot-created-at thread) now
@@ -320,13 +320,14 @@ while the mutable thread identity and journal start a new branch."
       (setf (magent-thread-turn-thread-id turn) session-id))
     thread))
 
-(defun magent-session-fork (source scope)
+(defun magent-session-fork (source scope &optional retain-id)
   "Return an independent fork of SOURCE in exact SCOPE.
 The fork retains SOURCE's committed conversation history, the selected agent,
 and the history limit.  A turn that is still running or queued is not committed
 history, so it is omitted and SOURCE keeps executing; this matches Codex
 `thread/fork' snapshot semantics.  Session-scoped approvals, child jobs, and
-unrelated metadata are not inherited.  SOURCE is never modified."
+unrelated metadata are not inherited.  SOURCE is never modified.
+RETAIN-ID is for continuing in a different workspace scope."
   (unless (magent-session-p source)
     (error "Expected a Magent session, got: %S" source))
   (unless scope
@@ -338,11 +339,14 @@ unrelated metadata are not inherited.  SOURCE is never modified."
          (fork (magent-session-create
                 :max-history (magent-session-max-history source)
                 :agent (magent-session-agent source)))
-         (fork-id (magent-session-get-id fork))
+         (fork-id (if retain-id
+                      (setf (magent-session-id fork) source-id)
+                    (magent-session-get-id fork)))
          (metadata
           (append
-           `((parent-session-id . ,source-id)
-             (forked-at . ,(float-time)))
+           (unless retain-id
+             `((parent-session-id . ,source-id)
+               (forked-at . ,(float-time))))
            (and source-title `((title . ,source-title))))))
     (setf (magent-session-metadata fork) metadata
           (magent-session-thread fork)
@@ -825,6 +829,131 @@ selected agent, and history limit so runtime UI handles remain valid."
     (expand-file-name
      (concat "projects/" (secure-hash 'sha1 scope))
      magent-session-directory))))
+
+(defun magent-session--workspace-files (scope id)
+  "Return ID's ledger files in SCOPE, with the header last."
+  (let ((header (expand-file-name (concat (magent-session-validate-id id) ".json")
+                                  (magent-session--scope-storage-directory scope))))
+    (list (magent-session--snapshot-filepath header)
+          (magent-session--log-filepath header) header)))
+
+(defun magent-session--workspace-assets (scope id)
+  "Return ID's private artifact directories in SCOPE."
+  (list (magent-session-media--directory-path scope id)
+        (magent-tool-output-spill--directory-path scope id)))
+
+(defun magent-session--file-digest (file)
+  "Hash the bytes of regular FILE without following a symlink."
+  (unless (and (file-regular-p file) (not (file-symlink-p file)))
+    (user-error "Magent: invalid workspace session file"))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file)
+    (secure-hash 'sha256 (current-buffer))))
+
+(defun magent-session--workspace-revision (scope id)
+  "Identify the saved header, snapshot and event log for ID in SCOPE."
+  (secure-hash 'sha256
+               (mapconcat #'magent-session--file-digest
+                          (magent-session--workspace-files scope id) "")))
+
+(defun magent-session-workspace-checkpoints (source origin destination)
+  "Record SOURCE's saved revision at ORIGIN for a possible return.
+Keep one revision per previously visited workspace, excluding DESTINATION.
+Only opaque scope keys travel with the session."
+  (let* ((key (magent-session-media--scope-key origin))
+         (target (magent-session-media--scope-key destination))
+         (prior (magent-session-metadata-value source 'workspace-checkpoints)))
+    (vconcat (list `((scope . ,key)
+                     (revision . ,(magent-session--workspace-revision
+                                   origin (magent-session-id source)))))
+             (seq-remove (lambda (entry) (member (alist-get 'scope entry) (list key target)))
+                         prior))))
+
+(defun magent-session-check-workspace-target (source scope &optional live)
+  "Reject a collision or independent edits to SOURCE's destination SCOPE.
+LIVE is the target's in-memory session, if present.  On a return only the
+exact saved revision left behind on departure may be replaced."
+  (let* ((id (magent-session-id source))
+         (key (magent-session-media--scope-key scope))
+         (entry (seq-find (lambda (row) (equal key (alist-get 'scope row)))
+                          (magent-session-metadata-value source 'workspace-checkpoints)))
+         (files (magent-session--workspace-files scope id))
+         (assets (magent-session--workspace-assets scope id)))
+    (when (or live entry (seq-some (lambda (path) (or (file-exists-p path) (file-symlink-p path)))
+                                    (append files assets)))
+      (unless (and entry (not (seq-some #'file-symlink-p assets))
+                   (equal (alist-get 'revision entry)
+                          (magent-session--workspace-revision scope id)))
+        (user-error "Magent: target session already exists or changed since departure"))
+      (when live
+        (let ((header (magent-session--header-data-for-session live scope)))
+          (unless (and (magent-session-thread live)
+                       (not (magent-session--unpersisted-events live (magent-session-thread live)))
+                       (or (equal (magent-session--json-text header)
+                                  (gethash live magent-session--written-header))
+                           ;; Loading a session reconstructs some metadata.
+                           (when-let* ((loaded (magent-session-read-file (car (last files))))
+                                       (saved (plist-get loaded :session)))
+                             (equal header (magent-session--header-data-for-session saved scope)))))
+            (user-error "Magent: target session has unsaved edits")))))))
+
+(define-error 'magent-session-workspace-rollback-error
+  "Magent: incomplete workspace rollback, recovery files retained")
+
+(defun magent-session-publish-workspace (scope id stage)
+  "Install the complete session for SCOPE and ID from STAGE.
+Keep existing identical assets.  Back up ledger files until every rename
+succeeds so a failed return cannot damage an earlier conversation."
+  (let* ((files (magent-session--workspace-files scope id))
+         (assets (magent-session--workspace-assets scope id))
+         (incoming (let ((magent-session-directory stage))
+                     (magent-session--workspace-files scope id)))
+         (directories (let ((magent-session-directory stage))
+                        (magent-session--workspace-assets scope id)))
+         (inhibit-quit t)
+         installed created complete)
+    (unwind-protect
+        (progn
+          (cl-loop for dir in directories for target in assets
+                   for prepare in (list #'magent-session-media--directory
+                                        #'magent-tool-output-spill--directory)
+                   when (file-directory-p dir) do
+                   (unless (file-directory-p target)
+                     (push target created)
+                     (funcall prepare scope id))
+                   (dolist (name (directory-files dir nil directory-files-no-dot-files-regexp))
+                     (let ((src (expand-file-name name dir))
+                           (dest (expand-file-name name target)))
+                       (if (or (file-exists-p dest) (file-symlink-p dest))
+                           (unless (equal (magent-session--file-digest src)
+                                          (magent-session--file-digest dest))
+                             (user-error "Magent: target workspace artifact changed"))
+                         (rename-file src dest)
+                         (push (cons dest nil) installed)))))
+          (cl-loop for src in incoming for dest in files
+                   for backup = (and (file-exists-p dest)
+                                     (expand-file-name (file-name-nondirectory dest) stage))
+                   do (make-directory (file-name-directory dest) t)
+                   (when backup (copy-file dest backup nil t nil t))
+                   (rename-file src dest (and backup t))
+                   (push (cons dest backup) installed))
+          (remhash (car (last files)) magent-session--metadata-cache)
+          (setq complete t))
+      (unless complete
+        (let (failed)
+          (dolist (entry installed)
+            (condition-case err
+                (if (cdr entry)
+                    (rename-file (cdr entry) (car entry) t)
+                  (delete-file (car entry)))
+              (error (setq failed err))))
+          (when failed
+            (signal 'magent-session-workspace-rollback-error
+                    (list stage (error-message-string failed))))
+          (dolist (dir created)
+            (when (and (file-directory-p dir) (directory-empty-p dir))
+              (delete-directory dir))))))))
 
 (defun magent-session--infer-file-scope (filepath)
   "Infer the session scope for FILEPATH."
@@ -1584,13 +1713,16 @@ validated against the declared MIME type before anything is written."
       (delete-directory directory t))))
 
 (defun magent-session-media-fork-session
-    (scope source-session-id target-session-id media-ids)
-  "Copy MEDIA-IDS in SCOPE from SOURCE-SESSION-ID to TARGET-SESSION-ID.
+    (scope source-session-id target-session-id media-ids &optional source-scope target-root)
+  "Copy MEDIA-IDS from SOURCE-SESSION-ID to TARGET-SESSION-ID in SCOPE.
+SOURCE-SCOPE defaults to SCOPE.  TARGET-ROOT optionally stages the copy.
 Missing source images are already unavailable to the source conversation and
 are skipped.  Any other failure removes the partial target directory."
-  (unless (equal source-session-id target-session-id)
+  (unless (and (equal source-session-id target-session-id)
+               (equal (or source-scope scope) scope))
     (let ((source-directory
-           (magent-session-media--directory-path scope source-session-id))
+           (magent-session-media--directory-path (or source-scope scope) source-session-id))
+          (magent-session-directory (or target-root magent-session-directory))
           (target-directory nil)
           completed)
       (unwind-protect

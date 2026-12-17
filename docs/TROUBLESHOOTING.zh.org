@@ -205,10 +205,8 @@ make compile
 - 如果第一个 tool result 后 continuation hang，检查 ~/tmp/magent-live-trace.el~ 。出现 ~gptel-curl-get-args :event enter~ 但没有对应 ~:event leave~ ，通常意味着 gptel 在 curl 启动前遇到 serialization error。检查 tool-call names、tool args 和 assistant ~tool_calls~ history 中是否有 Lisp symbols 或非 JSON-safe values。
 - 如果第一个 provider request 发出 tool call，但第二个 request 没有开始，确认 Magent 是否把 tool result 记录进 session，并通过 ~magent-agent-loop-request-for-current-session~ 重建 continuation prompt。
 - 如果 continuation 完成但没有 assistant text，检查 turn result 是否包含 ~(:reason empty-completion)~。Magent 不会发起 recovery request；reasoning-only 内容仍与 assistant text 分开。
-- 如果第二个 request 完成但 agent-shell 漏掉 final assistant text，记住
-  tool-enabled requests 可能是 non-streaming。Non-streaming string callback 可能就是
-  final completion，而不是 text delta；确认 ACP observer 是否发出了对应的 agent-shell
-  update。
+- 如果第二次请求已完成，但前端没有显示最终答复，检查 ACP 是否发出了最后一条
+  ~agent_message_chunk~ 消息。非流式请求的字符串回调可能包含完整答复。
 - 如果 direct ~emacsclient~ 通过但 ~make test-live-smoke~ 失败，确认设置了 ~EMACSCLIENT="emacsclient -s magent-live-test"~ 。
 - 如果测试意外加载旧 Magent，检查 ~load-history~ 、 ~load-path~ order 和 ~.elc~ 文件。 ~test/magent-live-test.el~ 使用 source loading with ~nosuffix~ ；添加文件到 live reload list 时保持这个行为。
 
@@ -263,7 +261,7 @@ make EMACSCLIENT="emacsclient -s magent-live-test" test-live-smoke
 
 1. 检查 ~*magent-log*~ 的错误细节。
 2. 确认 tool 已启用： ~magent-enable-tools~ 。
-3. 运行 ~M-x magent-list-agents~ ，并确认当前 agent-shell session mode。
+3. 运行 ~M-x magent-list-agents~ ，确认当前会话选择的 agent。
 
 *解决：*
 
@@ -330,8 +328,7 @@ Emacs。
 
 1. 检查代码路径是否使用 ~spawn_agent~ 、 ~send_agent_message~ 、 ~wait_agent~ 、 ~list_agents~ 和 ~close_agent~ 。
 2. 复读 ~docs/AGENT_JOBS.org~ 中的 job lifecycle contract。
-3. 在 agent-shell buffer 中查看紧凑 child-agent updates，并确认 parent session 中持久化的
-   ~agent-jobs~ 数据。
+3. 在对话中检查子任务的工具更新，并核对父会话中保存的 ~agent-jobs~ 数据。
 4. 检查 ~*magent-log*~ 中的 nested request 或 tool-call errors。
 5. Resume 后确认 parent session 仍有预期 ~agent-jobs~ metadata。
 
@@ -346,8 +343,8 @@ Emacs。
 
 *诊断：*
 
-运行 ~M-x magent-list-agents~ 检查 agent profiles，并确认当前 agent-shell session
-mode。
+在任一前端提交 ~/authority~ 查看当前 agent 的权限。运行 ~M-x magent-list-agents~
+可以检查 agent 配置。
 
 *解决：*
 
@@ -377,7 +374,25 @@ magent-session-directory  ; Default: ~/.emacs.d/magent/sessions/
 (make-directory magent-session-directory t)
 #+end_src
 
-** Agent-shell 问题
+** 前端问题
+
+*** 运行 ~M-x magent-start~ 时提示安装 agent-shell
+
+安装 Magent 时不会自动安装前端。要用 ~M-x magent-start~ ，请通过 ~M-x package-install~
+安装 ~agent-shell~ 0.66.1 或更新版本。若只用 agent-chat，直接在其中选择 Magent，
+并移除初始化文件中无条件执行的 ~magent-agent-shell-ensure-config~ 调用。
+
+*** agent-chat 打开了其他后端
+
+~M-x agent-chat~ 可能复用当前项目已有的对话。运行 ~C-u M-x agent-chat-new~
+并选择 Magent。如果没有这个选项，检查是否已安装 Magent，以及 ~agent-chat-agents~
+是否包含 Magent。 ~magent-agent-shell-ensure-config~ 只在 agent-shell 中注册 Magent。
+~M-x magent-start~ 始终打开 agent-shell。
+
+*** 在 agent-chat 中找不到已保存的会话
+
+先打开原项目中的文件，再在该项目的 Magent 对话中运行 ~M-x agent-chat-load-session~ 。
+Magent 按作用域列出会话。如果使用 TRAMP 且目录不属于任何项目，请回到原来的远程目录。
 
 *** Agent-shell buffer 不更新
 
@@ -402,9 +417,9 @@ magent-session-directory  ; Default: ~/.emacs.d/magent/sessions/
 
 *解决：*
 
-- 确认 agent-shell 版本满足 README 要求。
-- 在新的 ~M-x magent-start~ buffer 中复现，并检查 ~*Messages*~ 和
-  ~*magent-log*~ 是否有 update/rendering error。
+- 确认已安装的依赖版本满足 README 要求。
+- 用 ~M-x magent-start~ 或 ~C-u M-x agent-chat-new~ 新建会话复现问题。
+  检查 ~*Messages*~ 和 ~*magent-log*~ 中是否有更新或渲染错误。
 
 *** 内存占用高
 
@@ -416,8 +431,8 @@ magent-session-directory  ; Default: ~/.emacs.d/magent/sessions/
 (setq magent-max-history 50)
 #+end_src
 
-当前 session 不再需要保留在 active buffer 时，使用 ~M-x magent-start~ 启动另一个
-shell，然后选择新 conversation。
+要新建会话，用 ~M-x magent-start~ 在 agent-shell 中选择新会话，
+或在 Magent 对话中用 ~M-x agent-chat-new~ 。
 
 * Diagnostic Commands
 

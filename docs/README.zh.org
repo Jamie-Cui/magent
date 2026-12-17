@@ -19,7 +19,7 @@
 - [[file:../ARCHITECTURE.zh.html][ARCHITECTURE.zh.org]] ：产品定位、系统边界、模块层次、请求流和扩展模型。
 - [[file:../AGENT_WORKFLOW.zh.html][Agent 工作流程]] — 轮次调度、流式事件、schema 7 的存储格式与回放。
 - [[file:../AGENT_JOBS.zh.html][子任务指南]] — 启动 Magent 或 Codex 子任务、等待结果，以及向已保存的任务追问。
-- [[file:../UI_BACKENDS.zh.html][前端与会话]] — ACP 请求流程、会话设置、会话分支和内联图片。
+- [[file:../UI_BACKENDS.zh.html][前端与会话]] — 启动 agent-shell 或 agent-chat、选择模型和创建会话分支。
 - [[file:../PERFORMANCE_DIAGNOSIS.html][性能诊断（英文）]] — 批量保存流式内容与追加事件日志的实测结果。
 - [[file:../DOCTOR.zh.html][DOCTOR.zh.org]] ：Doctor probe API、信任边界、脱敏、session 和取消。
 - [[file:../PTC_MULTI_MODEL_PLAN.zh.html][PTC_MULTI_MODEL_PLAN.zh.org]] ：PTC、~run_code~ nested executor 和单个 agent loop 内多模型 phase 的详细实施计划。
@@ -52,7 +52,8 @@
 2. [[file:../COMMANDS.zh.html][COMMANDS.zh.org]]：内置 slash commands 和 Magent-owned LLM workflows。
 3. [[file:../TROUBLESHOOTING.zh.html][TROUBLESHOOTING.zh.org]]：常见问题。
 4. 运行 ~M-x magent-action-run-doctor~ 做自诊断。
-5. 使用 ~M-x magent-start~ 打开受支持的 agent-shell UI。
+5. 用 ~M-x magent-start~ 打开 agent-shell，或在 ~M-x agent-chat~ 中选择 Magent。
+   要新建对话并重新选择后端，用 ~C-u M-x agent-chat-new~ 。
 
 ** 开发者
 

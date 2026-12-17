@@ -9,7 +9,8 @@ Magent is an Emacs-native AI coding agent. Its core design choice is that a seri
 The boundary is intentionally narrow:
 
 - Magent-owned turns use ~gptel-request~ for provider calls. The optional Codex child executor opens an ACP connection through ~magent-codex.el~ and uses Codex's model and workspace read tools. Magent applies edit proposals through its own file tools.
-- Conversational interaction is supported only through ~agent-shell~ and its in-process ACP adapter. Explicit registered Actions may also expose trusted ~M-x~ command wrappers without creating another conversation frontend.
+- The optional frontends ~agent-shell~ and ~agent-chat~ connect through the
+  same in-process ACP adapter. Registered Actions can also expose trusted ~M-x~ commands.
 - Agent execution, Action invocation, tool orchestration, permission decisions, sessions, skills, capabilities, and child-agent jobs are owned by Magent.
 - Codex-style seatbelt, bubblewrap, sandbox, and shell isolation are out of scope. Magent permissions are workflow controls and audit records, not an OS security boundary.
 
@@ -18,12 +19,21 @@ The boundary is intentionally narrow:
 #+caption: Magent architecture boundary
 [[file:assets/img/diagrams/architecture-boundary.svg]]
 
-This shape keeps replacement points visible. A provider change should stay behind ~magent-sampling-gptel.el~ and gptel configuration. A frontend change should stay around ~magent-agent-shell.el~, ~magent-acp.el~, and ~magent-runtime-api.el~. An Action registration, Workflow, Step, or Invocation change should go through ~magent-action.el~, while isolated Action persistence belongs in ~magent-action-session.el~ and its interactive viewer belongs in ~magent-action-session-view.el~. A persistence or resume change should otherwise go through the ledger and session modules. A tool policy change should go through the permission and orchestrator modules.
+Provider changes belong in ~magent-sampling-gptel.el~ and gptel configuration.
+Both frontends send ACP requests to ~magent-acp.el~. The runtime API shares
+session and submission behavior across frontends. Only agent-shell uses
+~magent-agent-shell.el~ for configuration and context handling.
+
+~magent-action.el~ manages Action registration, Workflows, Steps, and
+Invocations. Isolated Action persistence and inspection live in
+~magent-action-session.el~ and ~magent-action-session-view.el~. The ledger
+and session modules handle persistence and resume. The permission and
+orchestrator modules enforce tool policies.
 
 ** TRAMP Locality Contract
 
 A remote project changes resource location, not Magent's control-plane host.
-The agent-shell UI, in-process ACP placeholder, gptel transport, runtime queue,
+The frontend, in-process ACP placeholder, gptel transport, runtime queue,
 ledger/session persistence, Action control flow, Doctor, skill installation,
 child-agent coordination, ~emacs_read~, ~emacs_eval~, ~emacs_eval_live~, and
 ~web_search~ remain local.  Remote session keys are normalized without probing
@@ -115,7 +125,9 @@ new prompt layer must update the manifest as well as the package data recipe.
 
 ** UI And Runtime API
 
-~magent-agent-shell.el~ registers the agent-shell configuration.
+~M-x magent-start~ opens agent-shell using the configuration from
+~magent-agent-shell.el~. Selecting Magent in ~M-x agent-chat~ uses Agent Chat's
+own configuration. Both create clients with ~magent-acp-make-client~.
 ~magent-acp.el~ handles ACP text, resource, and inline image blocks. The
 session retains user input for replay, and local ~file://~ resources also
 provide paths for project instruction discovery and capability resolution.
@@ -210,7 +222,7 @@ This catalog intentionally has no compatibility aliases:
 #+caption: One Magent agent turn
 [[file:assets/img/diagrams/one-magent-turn.svg]]
 
-1. A user prompt enters through agent-shell as an ACP ~session/prompt~ request.
+1. Either frontend sends the user prompt in an ACP ~session/prompt~ request.
 2. ACP resolves a registered slash command projection against the runtime session's exact scope. Unknown slash input remains an ordinary prompt.
 3. The registered Action enters ~magent-action.el~ for argument handling, feature preflight, and session-policy setup, then starts its generator-backed Workflow. Process and callback Steps run outside the agent queue. Agent and terminal Answer Steps enter ~magent-runtime-api.el~; a plain prompt enters the same API directly.
 4. ~magent-runtime-api.el~ resolves the request-local agent and exact tool set,
@@ -238,7 +250,7 @@ This continuation model is Codex-style in the sense that tool results feed a fol
 #+caption: Magent functional layers
 [[file:assets/img/diagrams/functional-layers.svg]]
 
-Magent can be understood through four user-facing workflows. The first is a coding assistant workflow: read code, search code, edit files, run tests, explain failures, and produce commit or PR-style summaries. The second is an Emacs runtime assistant workflow: use ~emacs_read~ for ordinary live inspection and reserve ~emacs_eval_live~ for explicitly approved arbitrary live operations. The third is an agent workflow: use skills, capabilities, and child-agent jobs. The fourth is an explicit Action workflow: invoke one registered Action from agent-shell slash input or an exposed ~M-x~ command wrapper. An Action may reuse the current conversation or create an isolated durable session; Doctor is the bundled isolated example.
+Magent can be understood through four user-facing workflows. The first is a coding assistant workflow: read code, search code, edit files, run tests, explain failures, and produce commit or PR-style summaries. The second is an Emacs runtime assistant workflow: use ~emacs_read~ for ordinary live inspection and reserve ~emacs_eval_live~ for explicitly approved arbitrary live operations. The third is an agent workflow: use skills, capabilities, and child-agent jobs. The fourth is an explicit Action workflow: invoke one registered Action through a slash command in either frontend or an exposed ~M-x~ command wrapper. An Action may reuse the current conversation or create an isolated durable session; Doctor is the bundled isolated example.
 
 The product is therefore more than a prompt box with tools. It turns Emacs workflows into actions that can be invoked, audited, resumed, and projected back into the UI.
 
@@ -275,15 +287,13 @@ Finalization errors are terminal failures, not successful results with hidden
 cleanup damage.
 
 ~magent-skills.el~ also owns frontend-neutral, scope-aware skill descriptors.
-ACP projects every instruction descriptor as ~$name~, which agent-shell renders
-as ~/$name~, and dispatches it as an ordinary runtime turn with an explicit
-skill selection. Skills never enter the Action registry and do not participate
+ACP advertises each instruction skill as ~$name~. Submitting ~/$name~ in
+either frontend starts an ordinary turn with that skill selected. Skills never enter the Action registry and do not participate
 in the Action Invocation lifecycle. Project agent, skill, capability, and
 Action definitions remain registered with their canonical project scope; no
 parallel skill catalog snapshot is maintained. ACP and request execution
 resolve against each runtime session's exact scope, allowing multiple project
-sessions to coexist safely. A future frontend may consume the same descriptor
-API while presenting command projections and skills as separate surfaces.
+sessions to coexist safely.
 
 ~magent-action-session.el~ supplies persistence, ledger recording, inspection,
 and cancellation for Actions using ~:session-policy 'isolated~.
@@ -311,7 +321,7 @@ activation requires an explicit prompt-keyword intent match in addition to
 contextual score; mode, feature, or file matches alone remain suggestions.
 Keyword matching uses word boundaries, and a capability cannot inject a linked
 skill whose declared tools are unavailable to the selected agent. The
-agent-shell session config exposes an ~Automatic capabilities~ switch for
+ACP session config exposes an ~Automatic capabilities~ switch for
 disabling this automatic layer without affecting explicitly selected skills.
 
 ~magent-skill-manager.el~ is a separate, lazily loaded user-maintenance layer.
@@ -347,8 +357,8 @@ Magent is closest to gptel plus a stateful agent runtime, not a replacement for 
 The practical consequence is that new work should preserve these boundaries:
 
 - Keep provider work in gptel and ~magent-sampling-gptel.el~.
-- Keep frontend work in ~magent-agent-shell.el~, ACP conversion in
-  ~magent-acp.el~, and shared runtime behavior in ~magent-runtime-api.el~.
+- Keep UI behavior in each frontend, ACP conversion in ~magent-acp.el~,
+  and shared runtime behavior in ~magent-runtime-api.el~.
 - Keep durable workflow state in the ledger.
 - Keep child-agent behavior aligned with ~docs/AGENT_JOBS.org~.
 - Treat permissions as confirmation/audit workflow, not as sandbox security.

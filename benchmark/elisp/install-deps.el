@@ -26,7 +26,7 @@
 (unless package-archive-contents
   (package-refresh-contents))
 
-(dolist (package '(gptel yaml compat acp agent-shell))
+(dolist (package '(gptel yaml compat acp))
   (unless (package-installed-p package)
     (package-install package)))
 

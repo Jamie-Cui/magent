@@ -74,9 +74,8 @@ Magent 使用 durable child-agent jobs 来支持协作式 agent 工作。它替�
 
 * UI 与恢复
 
-受支持的 agent-shell frontend 会渲染紧凑的 child-agent 生命周期更新。完整 child
-prompt、metadata、result/error 和 transcript 会持久化在 parent session 的
-~agent-jobs~ 数据中。
+Magent 通过 ACP 向 agent-shell 或 agent-chat 发送简短的子任务状态更新。
+父会话的 ~agent-jobs~ 数据保存子任务的完整提示词、元数据、结果或错误，以及对话记录。
 
 重新加载父会话后，可用 ~list_agents~ 查看已保存的任务和结果。将 ~include_closed~
 设为 true 还会列出已关闭或已取消的任务。向 Magent 子任务发送追问需要该任务的运行时
@@ -122,7 +121,7 @@ Magent 在启动 Codex 前记录磁盘版本。Codex 返回一处精确替换，
 
 - live Emacs buffers
 - 隔离的 ~emacs_eval~、受信任的 ~emacs_read~ 和显式 ~emacs_eval_live~
-- agent-shell UI
+- 通过进程内 ACP 客户端连接的 ~agent-shell~ 和 ~agent-chat~
 - project-scoped sessions
 - gptel transport
 

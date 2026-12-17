@@ -23,13 +23,9 @@
 (defvar agent-shell-agent-configs)
 (defvar agent-shell-session-strategy)
 
-(declare-function agent-shell--context "agent-shell")
-(declare-function agent-shell--get-current-line-context "agent-shell")
-(declare-function agent-shell--get-files-context "agent-shell")
-(declare-function agent-shell--get-region-context "agent-shell")
-(declare-function agent-shell-get-config "agent-shell")
-(declare-function agent-shell-make-agent-config "agent-shell")
-(declare-function agent-shell-start "agent-shell")
+(declare-function agent-shell-get-config "ext:agent-shell")
+(declare-function agent-shell-make-agent-config "ext:agent-shell")
+(declare-function agent-shell-start "ext:agent-shell")
 
 (defconst magent-agent-shell--identifier 'magent
   "Agent-shell config identifier used by Magent.")
@@ -41,8 +37,10 @@
   "Dynamically non-nil while agent-shell builds context for Magent.")
 
 (defun magent-agent-shell--ensure-loaded ()
-  "Load `agent-shell' before using its public runtime API."
-  (require 'agent-shell))
+  "Load the optional shell and install Magent's context compatibility advice."
+  (unless (require 'agent-shell nil t)
+    (user-error "Install agent-shell 0.66.1+ with M-x package-install or select Magent in M-x agent-chat"))
+  (magent-agent-shell--install-context-compatibility))
 
 (defun magent-agent-shell--make-client (buffer)
   "Create Magent's in-process ACP client for BUFFER.
@@ -76,6 +74,7 @@ directory-local frontend configuration keeps precedence."
   "Return the welcome message for Magent agent-shell buffers."
   "\nMagent\n")
 
+;;;###autoload
 (defun magent-agent-shell-ensure-config ()
   "Ensure Magent's config maker is registered with agent-shell.
 Return Magent's identifier for use as an agent-shell preferred config.  This
@@ -90,12 +89,13 @@ discovery."
 
 ;;;###autoload
 (defun magent-start ()
-  "Start Magent's preferred conversational frontend."
+  "Start Magent in agent-shell."
   (interactive)
-  (magent-runtime-ensure-initialized)
-  (let ((agent-shell-session-strategy
+  (let ((config (magent-agent-shell-make-config))
+        (agent-shell-session-strategy
          magent-agent-shell-session-strategy))
-    (agent-shell-start :config (magent-agent-shell-make-config))))
+    (magent-runtime-ensure-initialized)
+    (agent-shell-start :config config)))
 
 ;;;; Temporary agent-shell context compatibility
 
@@ -189,8 +189,6 @@ inverted range.  Blank line context is not useful for Magent, so skip it."
   (dolist (entry magent-agent-shell--context-compatibility-advices)
     (unless (advice-member-p (cdr entry) (car entry))
       (advice-add (car entry) :around (cdr entry)))))
-
-(magent-agent-shell--install-context-compatibility)
 
 (provide 'magent-agent-shell)
 ;;; magent-agent-shell.el ends here

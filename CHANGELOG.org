@@ -115,6 +115,11 @@ intentional tagged release is planned as ~v0.2.0~.
 
 ** Changed
 
+- Magent now installs without a conversational frontend. Install ~agent-shell~
+  0.66.1+ for ~M-x magent-start~, or select Magent in ~M-x agent-chat~.
+  Both frontends use the same in-process ACP adapter. Existing agent-shell
+  configurations keep working.
+
 - Codex child jobs read within the project. Magent declines ACP workspace
   permission requests for writes, commands, and additional directories.
 

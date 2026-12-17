@@ -158,24 +158,149 @@ queued submission starts."
         (magent-runtime-api--wrap-session session target-scope)
       (magent-runtime-session-register target-scope session))))
 
-(defun magent-runtime-session-fork (source-runtime-session)
+(defun magent-runtime-api--copy-fork-options (source-runtime-session runtime-session)
+  "Copy stable SOURCE-RUNTIME-SESSION options to RUNTIME-SESSION."
+  (setf (magent-runtime-session-effort runtime-session)
+        (magent-runtime-session-effort source-runtime-session)
+        (magent-runtime-session-thinking runtime-session)
+        (magent-runtime-session-thinking source-runtime-session)
+        (magent-runtime-session-model-route runtime-session)
+        (magent-runtime-session-model-route source-runtime-session)
+        (magent-runtime-session-pending-skills runtime-session) nil
+        (magent-runtime-session-metadata runtime-session)
+        (list :capabilities-enabled
+              (magent-runtime-session-capabilities-enabled-p
+               source-runtime-session)))
+  ;; The fork is a durable session of its own, so its inherited
+  ;; options must survive a later `session/load' as well.
+  (magent-runtime-api--mirror-agent-option runtime-session)
+  (magent-runtime-api--mirror-model-option runtime-session)
+  (magent-runtime-api--mirror-option
+   runtime-session 'effort
+   (and (magent-runtime-session-effort runtime-session)
+        (magent-effort-option-string
+         (magent-runtime-session-effort runtime-session))))
+  (magent-runtime-api--mirror-option
+   runtime-session 'thinking
+   (and (magent-runtime-session-thinking runtime-session)
+        (magent-thinking-option-string
+         (magent-runtime-session-thinking runtime-session))))
+  (magent-runtime-api--mirror-option
+   runtime-session 'capabilities-enabled
+   (if (magent-runtime-session-capabilities-enabled-p
+        runtime-session)
+       "enabled" "disabled")))
+
+(defun magent-runtime-workspace-blocker (session)
+  "Return why SESSION cannot leave or be replaced in its workspace.
+Child jobs can outlive the parent turn and persist more results later."
+  (cond
+   ((magent-runtime-queue-session-busy-p session)
+    "Wait for Magent to finish active and queued work before changing workspace")
+   ((seq-some (lambda (job)
+                (memq (magent-agent-job-status job) '(queued running waiting)))
+              (magent-session-agent-jobs session))
+    "Wait for Magent child jobs to finish before changing workspace")))
+
+(defun magent-runtime-api--workspace-target (source scope)
+  "Validate SOURCE's return to SCOPE and return the earlier live session."
+  (let* ((id (magent-session-id source))
+         (wrapper (magent-runtime-session-from-id id scope))
+         (stored (and wrapper (magent-runtime-session-magent-session wrapper)))
+         (current (magent-session-get-if-present scope))
+         (installed (and current (equal id (magent-session-id current)) current))
+         (target (or stored installed)))
+    (when wrapper (magent-runtime-api--assert-session-available wrapper))
+    (when (and installed stored (not (eq installed stored)))
+      (user-error "Magent: target session has conflicting owners"))
+    (when-let* ((reason (and target (magent-runtime-workspace-blocker target))))
+      (user-error "Target workspace: %s" reason))
+    (magent-session-check-workspace-target source scope target)
+    target))
+
+(defun magent-runtime-api--move-session (runtime scope)
+  "Continue idle RUNTIME in SCOPE, keeping its ID and committed history."
+  (let* ((source (magent-runtime-session-magent-session runtime))
+         (id (magent-runtime-session-id runtime))
+         (origin (magent-runtime-session-scope runtime))
+         (previous-project magent-runtime--active-project-scope)
+         stage complete)
+    (unless (and (not (equal origin scope)) (equal id (magent-session-id source)))
+      (user-error "Magent: invalid workspace source"))
+    (when-let* ((reason (magent-runtime-workspace-blocker source)))
+      (user-error "%s" reason))
+    (magent-runtime-api--workspace-target source scope)
+    (unwind-protect
+        (progn
+          (magent-runtime-prepare-context scope)
+          (magent-session-save-for-session source origin t)
+          (magent-session--cancel-deferred-save-for-session source origin)
+          (setq stage (make-temp-file (expand-file-name ".move-" magent-session-directory) t))
+          (let* ((session (magent-session-fork source scope t))
+                 (next (magent-runtime-session-create :id id :scope scope :magent-session session))
+                 (thread (magent-session-thread source)))
+            (magent-session-refresh-agent session scope)
+            (magent-session-set-metadata-value
+             session 'workspace-checkpoints
+             (magent-session-workspace-checkpoints source origin scope))
+            (magent-runtime-api--copy-fork-options runtime next)
+            (magent-tool-output-spill-fork-session
+             scope id id (magent-thread-spill-result-ids thread) origin stage)
+            (magent-session-media-fork-session
+             scope id id (magent-session-media-references thread) origin stage)
+            (let ((magent-session-directory stage))
+              (magent-session-save-for-session session scope t))
+            ;; Nothing in the target registry or its files changes before this point.
+            (let ((prior (magent-runtime-api--workspace-target source scope))
+                  (inhibit-quit t))
+              (when-let* ((reason (magent-runtime-workspace-blocker source)))
+                (user-error "%s" reason))
+              (condition-case err
+                  (magent-session-publish-workspace scope id stage)
+                (magent-session-workspace-rollback-error
+                 ;; Do not delete the only remaining backup on a second I/O failure.
+                 (setq stage nil)
+                 (signal (car err) (cdr err))))
+              (when prior
+                (magent-session--cancel-deferred-save-for-session prior scope)
+                (when (eq prior (magent-session-get-if-present scope))
+                  (puthash scope session magent-session--scoped-sessions)
+                  (when (eq magent--current-session prior)
+                    (setq magent--current-session session))))
+              (puthash (magent-runtime-api--session-key scope id) next magent-runtime-api--sessions)
+              (setq complete t)
+              next)))
+      (unless complete (setq magent-runtime--active-project-scope previous-project))
+      (when stage
+        (condition-case err
+            (delete-directory stage t)
+          (file-error
+           (magent-log "WARN workspace staging cleanup: %s" (error-message-string err))))))))
+
+(cl-defun magent-runtime-session-fork (source-runtime-session &optional destination)
   "Return a detached, durable fork of SOURCE-RUNTIME-SESSION.
 The source may keep running: only its committed (terminal) turns are copied,
 which matches Codex `thread/fork' snapshot semantics.  Stable session options
 are copied, while approvals, child jobs, and one-shot skills start empty.  The
 fork remains detached from the ambient scope until its first submission so the
-source frontend stays current."
+source frontend stays current.
+With DESTINATION, continue an idle session in a different workspace under
+the same ID.  Return only to an unchanged earlier snapshot."
   (unless (magent-runtime-session-p source-runtime-session)
     (error "Expected a runtime session, got: %S" source-runtime-session))
   (magent-runtime-api--assert-session-available source-runtime-session)
   (let* ((source-session
           (magent-runtime-session-magent-session source-runtime-session))
-         (scope (magent-runtime-session-scope source-runtime-session)))
-    (unless scope
+         (origin (magent-runtime-session-scope source-runtime-session))
+         (scope (or destination origin)))
+    (unless origin
       (error "Magent: cannot fork a runtime session without an explicit scope"))
     (when-let* ((thread (magent-session-thread source-session)))
-      (unless (equal (magent-thread-scope thread) scope)
+      (unless (equal (magent-thread-scope thread) origin)
         (error "Magent: source thread scope does not match its runtime scope")))
+    (when destination
+      (cl-return-from magent-runtime-session-fork
+        (magent-runtime-api--move-session source-runtime-session destination)))
     (let* ((fork-session (magent-session-fork source-session scope))
            (fork-id (magent-session-get-id fork-session))
            (source-id (magent-runtime-session-id source-runtime-session))
@@ -196,43 +321,12 @@ source frontend stays current."
             ;; slot or execution lease.  Preflight before creating artifacts.
             (magent-runtime-session-ensure-registerable
              scope fork-session t)
-            (magent-tool-output-spill-fork-session
-             scope source-id fork-id spill-ids)
-            (magent-session-media-fork-session
-             scope source-id fork-id media-ids)
+            (magent-tool-output-spill-fork-session scope source-id fork-id spill-ids)
+            (magent-session-media-fork-session scope source-id fork-id media-ids)
             (magent-session-save-for-session fork-session scope)
             (setq runtime-session
                   (magent-runtime-api--wrap-session fork-session scope))
-            (setf (magent-runtime-session-effort runtime-session)
-                  (magent-runtime-session-effort source-runtime-session)
-                  (magent-runtime-session-thinking runtime-session)
-                  (magent-runtime-session-thinking source-runtime-session)
-                  (magent-runtime-session-model-route runtime-session)
-                  (magent-runtime-session-model-route source-runtime-session)
-                  (magent-runtime-session-pending-skills runtime-session) nil
-                  (magent-runtime-session-metadata runtime-session)
-                  (list :capabilities-enabled
-                        (magent-runtime-session-capabilities-enabled-p
-                         source-runtime-session)))
-            ;; The fork is a durable session of its own, so its inherited
-            ;; options must survive a later `session/load' as well.
-            (magent-runtime-api--mirror-agent-option runtime-session)
-            (magent-runtime-api--mirror-model-option runtime-session)
-            (magent-runtime-api--mirror-option
-             runtime-session 'effort
-             (and (magent-runtime-session-effort runtime-session)
-                  (magent-effort-option-string
-                   (magent-runtime-session-effort runtime-session))))
-            (magent-runtime-api--mirror-option
-             runtime-session 'thinking
-             (and (magent-runtime-session-thinking runtime-session)
-                  (magent-thinking-option-string
-                   (magent-runtime-session-thinking runtime-session))))
-            (magent-runtime-api--mirror-option
-             runtime-session 'capabilities-enabled
-             (if (magent-runtime-session-capabilities-enabled-p
-                  runtime-session)
-                 "enabled" "disabled"))
+            (magent-runtime-api--copy-fork-options source-runtime-session runtime-session)
             (magent-session-save-for-session fork-session scope)
             (setq completed t)
             (magent-log "INFO runtime session forked: %s -> %s scope=%s"

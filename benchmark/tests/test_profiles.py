@@ -706,6 +706,17 @@ def test_make_clean_skips_unavailable_docker_but_cleans_local_files(
     assert not marker.parent.exists()
 
 
+def test_elpa_bundle_needs_no_frontend(tmp_path: Path) -> None:
+    source = tmp_path / "elpa"
+    for name in ("gptel", "acp", "yaml", "compat"):
+        (source / f"{name}-1.0").mkdir(parents=True)
+
+    bundle = cli.prepare_elpa_bundle(source, tmp_path / "bundle")
+    metadata = json.loads((bundle / "bundle.json").read_text())
+    assert set(metadata["packages"]) == {"gptel", "acp", "yaml", "compat"}
+    assert {"agent-shell", "agent-chat", "shell-maker"}.isdisjoint(metadata["not_present"])
+
+
 def test_emacs_bundle_build_uses_config_proxy_without_leaking_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

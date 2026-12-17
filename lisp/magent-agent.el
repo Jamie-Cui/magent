@@ -79,6 +79,7 @@ was not already emitted as text deltas."
       (and request-state
            (let ((scope (magent-request-context-scope request-state)))
              (and (stringp scope) scope)))
+      (and request-context (plist-get request-context :working-directory))
       (magent-project-root nil t)))
 
 (defun magent-agent--capabilities-enabled-p (request-context)
@@ -315,8 +316,14 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                                   (magent-skills-get-instruction-prompts
                                    resolved-skill-names request-scope)))
                  (context-provider-messages
-                  (magent-agent--context-provider-messages
-                   user-prompt dispatch-context request-project-root))
+                  (let ((messages (magent-agent--context-provider-messages
+                                   user-prompt dispatch-context request-project-root))
+                        (cwd (plist-get dispatch-context :working-directory)))
+                    (when (and cwd (not (equal (directory-file-name cwd)
+                                               (directory-file-name request-project-root))))
+                      (push (format "Current working directory for tools is %S." cwd)
+                            messages))
+                    messages))
                  (project-instructions
                   (magent-project-instructions-system-message
                    request-project-root dispatch-context))

@@ -17,7 +17,7 @@ Welcome to the Magent documentation. Magent is an Emacs Lisp AI coding agent wit
 - [[file:ARCHITECTURE.html][ARCHITECTURE.org]] — Product positioning, system boundaries, module layers, request flow, and capability model
 - [[file:AGENT_WORKFLOW.html][Agent workflow]] — Turn scheduling, streaming events, schema 7 storage, and replay
 - [[file:AGENT_JOBS.html][Child-agent jobs]] — Start a Magent or Codex child, wait for it, and follow up on a saved job
-- [[file:UI_BACKENDS.html][Frontend and sessions]] — ACP request flow, session settings, conversation forks, and inline images
+- [[file:UI_BACKENDS.html][Frontends and sessions]] — Start agent-shell or agent-chat, choose a model, and fork a conversation
 - [[file:PERFORMANCE_DIAGNOSIS.html][Performance diagnosis]] — Measurements behind batched streaming saves and the append-only event log
 - [[file:DOCTOR.html][DOCTOR.org]] — Safe Doctor probe API, trust boundary, redaction, sessions, and cancellation
 - [[file:PTC_MULTI_MODEL_PLAN.zh.html][PTC_MULTI_MODEL_PLAN.zh.org]] — Chinese implementation plan for PTC, ~run_code~, and multi-model phases in one agent loop
@@ -46,7 +46,8 @@ Welcome to the Magent documentation. Magent is an Emacs Lisp AI coding agent wit
 2. [[file:COMMANDS.html][COMMANDS.org]] — Built-in slash commands and Magent-owned LLM workflows
 3. [[file:TROUBLESHOOTING.html][TROUBLESHOOTING.org]] — Common issues and solutions
 4. Run ~M-x magent-action-run-doctor~ for self-diagnostics
-5. Use ~M-x magent-start~ to open the supported agent-shell UI
+5. Open agent-shell with ~M-x magent-start~ or select Magent in ~M-x agent-chat~.
+   To choose the backend for a fresh chat, use ~C-u M-x agent-chat-new~.
 
 ** For Developers
 1. [[file:CONTRIBUTING.html][CONTRIBUTING.org]] — Code style and PR process

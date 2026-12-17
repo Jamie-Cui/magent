@@ -8,7 +8,7 @@
 ;; Maintainer: Jamie Cui <jamie.cui@outlook.com>
 ;; Keywords: tools, ai, copilot
 ;; Package-Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (gptel "0.9.8") (yaml "1.0.0") (compat "30.1.0.0") (acp "0.13.1") (agent-shell "0.66.1"))
+;; Package-Requires: ((emacs "29.1") (gptel "0.9.8") (yaml "1.0.0") (compat "30.1.0.0") (acp "0.13.1"))
 ;; URL: https://github.com/jamie-cui/magent
 
 ;; This file is not part of GNU Emacs.
@@ -40,7 +40,7 @@
 ;; - Shell command execution
 ;; - Streaming responses
 ;; - Session management with conversation history
-;; - agent-shell frontend through an in-process ACP adapter
+;; - Optional agent-shell and agent-chat frontends via in-process ACP
 ;; - Agent system with specialized agents and permission control
 ;;
 ;; Agent System:
@@ -57,11 +57,11 @@
 ;;   M-x customize-group RET magent RET
 ;;
 ;; Usage:
-;;   M-x magent-start                    - Start the Magent frontend
-;;   M-x agent-shell                     - Select a registered agent backend
+;;   M-x magent-start                    - Open Magent in agent-shell
+;;   M-x agent-chat                      - Select Magent in agent-chat
 ;;
-;; Once inside Magent, use agent-shell's native commands and slash menu for
-;; prompt submission, region/context transfer, Actions, skills, and interrupts.
+;; Install your preferred frontend separately.  To add Magent to the generic
+;; agent-shell picker, call `magent-agent-shell-ensure-config'.
 ;;
 ;; Setup:
 ;; 1. Configure gptel with your provider and API key:
@@ -107,12 +107,19 @@
 (require 'magent-runtime-api)
 (require 'magent-action)
 (require 'magent-acp)
-(require 'magent-agent-shell)
 (require 'magent-agent-registry)
 (require 'magent-agent-file)
 (require 'magent-permission)
 (require 'magent-skills)
 (require 'magent-capability)
+
+;; Keep the optional shell entry points available in manual installations.
+(autoload 'magent-start "magent-agent-shell"
+  "Start Magent in agent-shell." t)
+(autoload 'magent-agent-shell-make-config "magent-agent-shell"
+  "Return the agent-shell configuration for Magent.")
+(autoload 'magent-agent-shell-ensure-config "magent-agent-shell"
+  "Register Magent with the agent-shell picker.")
 
 ;; Skill management is optional and network-aware, so keep it lazy.
 (autoload 'magent-find-skill "magent-skill-manager"
