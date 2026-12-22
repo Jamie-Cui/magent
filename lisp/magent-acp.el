@@ -21,6 +21,9 @@
 (require 'url-util)
 (require 'acp)
 (require 'magent-approval)
+(require 'magent-agent-job)
+(require 'magent-lifecycle-events)
+(require 'magent-tools)
 (require 'magent-agent-registry)
 (require 'magent-config)
 (require 'magent-json)
@@ -302,6 +305,7 @@ the leading slash, so agent-shell displays them as `/$NAME'."
     (load . t)
     (resume . t)
     (fork)
+    (subagents)
     (title)))
 
 (defun magent-acp--initialize-response ()
@@ -784,9 +788,92 @@ Each handler runs inside the CLIENT's context buffer (via
         bindings))
      magent-acp--client-session-scopes)))
 
-(defun magent-acp--session-success (client runtime-session on-success cwd)
+(defvar magent-acp--child-clients (make-hash-table :test #'eq :weakness 'key)
+  "Negotiated clients and the child turns announced on each connection.")
+
+(defun magent-acp--child-summary (job)
+  "Return the job ID and a bounded outcome for JOB, without its transcript."
+  (let ((outcome (or (magent-agent-job-error job) (magent-agent-job-result job))))
+    (concat "Job " (magent-agent-job-id job)
+            (when (and (stringp outcome) (not (string-blank-p outcome)))
+              (concat "\n" (truncate-string-to-width outcome 512 nil nil "…"))))))
+
+(defun magent-acp--publish-child (client job &optional replay)
+  "Publish JOB to an opted-in CLIENT as a summary-only ACP subagent.
+Keep cancellation authority local to the exact announced turn."
+  (when-let* ((children (gethash client magent-acp--child-clients)))
+    (let* ((parent (magent-agent-job-parent-session-id job))
+           (id (concat "magent-child/" parent "/" (magent-agent-job-id job)))
+           (status (magent-agent-job-status job))
+           (active (memq status '(running queued waiting)))
+           (token (magent-tools-agent-job-cancel-token job))
+           (previous (gethash id children))
+           (title (string-join
+                   (delq nil (list (magent-agent-job-agent-name job)
+                                   (or (magent-agent-job-task-name job)
+                                       (magent-agent-job-id job)))) " / ")))
+      ;; Deferred start and wait notifications can follow a terminal event.
+      (unless (and (not replay) (eq job (car previous)) (eq status (nth 1 previous))
+                   (eq token (nth 2 previous)))
+        (puthash id (list job status token) children)
+        (magent-acp--session-update
+         client parent
+         `((sessionUpdate . "subagent_update") (sessionId . ,id)
+           (title . ,title)
+           (state . ((state . ,(if active "running" "idle"))
+                     ,@(when (eq status 'cancelled) '((stopReason . "cancelled")))))
+           (capabilities . ,(if token '((cancel)) (make-hash-table :test #'equal)))
+           (_meta . ((jobStatus . ,(symbol-name status))
+                     (jobSummary . ,(magent-acp--child-summary job))))))))))
+
+(defun magent-acp--child-event (event)
+  "Send a child EVENT only to clients bound to its exact live parent."
+  (when (eq (plist-get event :type) 'agent-job-event)
+    (when-let* ((job (plist-get event :job))
+                (parent (magent-agent-job-parent-session-id job))
+                (scope (plist-get event :scope))
+                (runtime (magent-runtime-session-from-id parent scope))
+                (session (magent-runtime-session-magent-session runtime))
+                ((eq job (magent-session-agent-job session (magent-agent-job-id job)))))
+      (maphash
+       (lambda (client _children)
+         (when (equal scope (magent-acp--client-session-scope client parent))
+           (magent-acp--publish-child client job)))
+       magent-acp--child-clients))))
+
+(defun magent-acp--cancel-child (client id)
+  "Cancel ID only while CLIENT still owns this exact child and turn."
+  (when-let* ((children (gethash client magent-acp--child-clients))
+              (entry (gethash id children))
+              (job (car entry))
+              (token (nth 2 entry))
+              (parent (magent-agent-job-parent-session-id job))
+              (scope (magent-acp--client-session-scope client parent))
+              (runtime (magent-runtime-session-from-id parent scope))
+              (session (magent-runtime-session-magent-session runtime))
+              ((eq job (magent-session-agent-job session (magent-agent-job-id job)))))
+    (magent-tools-cancel-agent-job job token)))
+
+(defun magent-acp--negotiate-children (client params)
+  "Enable child updates only when CLIENT advertises subagent support."
+  ;; Empty ACP objects can be decoded as nil, distinct from an absent key.
+  (let ((support (map-elt (map-elt params 'clientCapabilities) 'subagents :absent)))
+    (if (or (eq support t) (listp support) (hash-table-p support))
+        (progn
+          (puthash client (make-hash-table :test #'equal) magent-acp--child-clients)
+          (magent-lifecycle-events-add-sink #'magent-acp--child-event))
+      (remhash client magent-acp--child-clients))))
+
+(defun magent-acp--session-success (client runtime-session on-success cwd &optional replay)
   "Bind RUNTIME-SESSION to CWD before notifying CLIENT via ON-SUCCESS."
   (magent-acp--bind-client-session client runtime-session cwd)
+  (when (gethash client magent-acp--child-clients)
+    (dolist (job (reverse (magent-session-agent-jobs
+                           (magent-runtime-session-magent-session runtime-session))))
+      (when (and (equal (magent-agent-job-parent-session-id job)
+                        (magent-runtime-session-id runtime-session))
+                 (or replay (memq (magent-agent-job-status job) '(running queued waiting))))
+        (magent-acp--publish-child client job t))))
   (funcall on-success (magent-acp--session-response runtime-session))
   (magent-acp--notify-available-commands client runtime-session)
   (magent-acp--notify-session-info client runtime-session))
@@ -842,6 +929,7 @@ but omit the reason prefix from the ordinary tool-call UI."
                text))))
       (lambda (event)
         (pcase (plist-get event :type)
+          ('user-message (reset-stream))
           ('assistant-message-start
            (when (and (eq stream-kind 'assistant) (not stream-start-p))
              (magent-acp--session-update
@@ -1008,7 +1096,7 @@ but omit the reason prefix from the ordinary tool-call UI."
       (let ((context-buffer (map-elt client :context-buffer)))
         (and (buffer-live-p context-buffer) context-buffer))))
 
-(cl-defstruct magent-acp--binding scope cwd)
+(cl-defstruct magent-acp--binding scope cwd submission-id)
 
 (defvar magent-acp--client-session-scopes
   (make-hash-table :test #'eq :weakness 'key)
@@ -1400,6 +1488,7 @@ projection agrees."
              (params (or (map-elt request :params) nil)))
         (pcase method
           ("initialize"
+           (magent-acp--negotiate-children client params)
            (funcall on-success (magent-acp--initialize-response)))
           ("session/new"
            (let* ((cwd (or (map-elt params 'cwd) default-directory))
@@ -1438,7 +1527,7 @@ projection agrees."
                        (when (equal method "session/load")
                          (magent-acp--replay-session client runtime-session))
                        (magent-acp--session-success
-                        client runtime-session on-success cwd)))
+                        client runtime-session on-success cwd (equal method "session/load"))))
                  ;; Preflight exact-session replacement before preparing scope.
                  (magent-runtime-session-ensure-registerable
                   scope candidate-session)
@@ -1450,7 +1539,7 @@ projection agrees."
                    (when (equal method "session/load")
                      (magent-acp--replay-session client runtime-session))
                    (magent-acp--session-success
-                    client runtime-session on-success cwd))))))
+                    client runtime-session on-success cwd (equal method "session/load")))))))
           ("session/fork"
            (let* ((source-id (map-elt params 'sessionId))
                   (_ (magent-session-validate-id source-id))
@@ -1541,37 +1630,26 @@ projection agrees."
                 (lambda (status result)
                   (magent-acp--complete-prompt-request
                    on-success on-failure status result))))
-              (skill-command
-               (let ((skill-name (plist-get skill-command :name)))
-                 (magent-runtime-submit
-                  runtime-session (plist-get input :display-text)
-                  :context context
-                  :skills
-                  (magent-acp--skill-selection runtime-session skill-name)
-                  :turn-metadata
-                  (list :content-blocks (plist-get input :content-blocks)
-                        :explicit-skill skill-name
-                        :skill-invocation 'acp-command)
-                  :observer (magent-acp--observer client session-id)
-                  :approval-provider
-                  (magent-acp--approval-provider client session-id)
-                  :on-complete
-                  (lambda (status result)
-                    (magent-acp--complete-prompt-request
-                     on-success on-failure status result)))))
               (t
-               (magent-runtime-submit
-                runtime-session (plist-get input :display-text)
-                :context context
-                :turn-metadata
-                (list :content-blocks (plist-get input :content-blocks))
-                :observer (magent-acp--observer client session-id)
-                :approval-provider
-                (magent-acp--approval-provider client session-id)
-                :on-complete
-                (lambda (status result)
-                  (magent-acp--complete-prompt-request
-                   on-success on-failure status result)))))))
+               (let ((skill-name (plist-get skill-command :name)))
+                 (setf (magent-acp--binding-submission-id binding)
+                       (magent-runtime-submit
+                        runtime-session (plist-get input :display-text)
+                        :context context
+                        :skills (when skill-name
+                                  (magent-acp--skill-selection runtime-session skill-name))
+                        :turn-metadata
+                        (append (list :content-blocks (plist-get input :content-blocks))
+                                (when skill-name
+                                  (list :explicit-skill skill-name
+                                        :skill-invocation 'acp-command)))
+                        :observer (magent-acp--observer client session-id)
+                        :approval-provider
+                        (magent-acp--approval-provider client session-id)
+                        :on-complete
+                        (lambda (status result)
+                          (magent-acp--complete-prompt-request
+                           on-success on-failure status result)))))))))
           (_
            (error "Unsupported ACP method: %s" method))))
     (error
@@ -1608,15 +1686,19 @@ active message running forever)."
     (pcase method
       ("session/cancel"
        (when-let* ((session-id (map-elt params 'sessionId)))
-         (let* ((scope (magent-acp--request-session-scope client session-id))
-                (runtime-session
-                 (magent-acp--runtime-session-by-id session-id scope)))
-           (when runtime-session
-             (magent-log "INFO ACP session cancel: session=%s reason=%s"
-                         session-id
-                         (or (map-elt params 'reason) ""))
-             (or (magent-action-cancel-session runtime-session)
-                 (magent-runtime-cancel runtime-session))))))
+         ;; Child ids cannot be valid durable session ids.  Stale and
+         ;; unannounced children must never fall through to parent cancellation.
+         (if (string-prefix-p "magent-child/" session-id)
+             (magent-acp--cancel-child client session-id)
+           (let* ((scope (magent-acp--request-session-scope client session-id))
+                  (runtime-session
+                   (magent-acp--runtime-session-by-id session-id scope)))
+             (when runtime-session
+               (magent-log "INFO ACP session cancel: session=%s reason=%s"
+                           session-id
+                           (or (map-elt params 'reason) ""))
+               (or (magent-action-cancel-session runtime-session)
+                   (magent-runtime-cancel runtime-session)))))))
       (_
        (magent-log "WARN unsupported ACP notification: %s" method)))))
 
@@ -1624,6 +1706,28 @@ active message running forever)."
   "Register command refresh after the ACP frontend is first activated."
   (add-hook 'magent-action-registry-changed-hook
             #'magent-acp--refresh-available-commands))
+
+(defun magent-acp--steer-ready-p (client id)
+  "Return the Steer handler for CLIENT's active submission in session ID."
+  (when-let* ((binding (magent-acp--client-binding client id))
+              (submission (magent-acp--binding-submission-id binding))
+              (runtime (magent-runtime-session-from-id id (magent-acp--binding-scope binding))))
+    (magent-runtime-steer-handler runtime submission)))
+
+(defun magent-acp-steer (client id prompt success failure)
+  "Steer CLIENT's turn in session ID with PROMPT, then call SUCCESS or FAILURE."
+  (condition-case err
+      (let* ((handler (or (magent-acp--steer-ready-p client id)
+                          (error "No steerable Magent turn")))
+             (runtime (magent-runtime-session-from-id
+                       id (magent-acp--request-session-scope client id)))
+             (input (magent-acp--materialize-images
+                     (magent-acp--prompt-input prompt) runtime))
+             (text (plist-get input :display-text)))
+        (when (string-empty-p text) (error "Empty Steer prompt"))
+        (unless (funcall handler text (plist-get input :content-blocks) success failure)
+          (error "Magent turn is no longer accepting input")))
+    (error (funcall failure (error-message-string err)))))
 
 (defun magent-acp--workspace-blocker (client id)
   "Return why CLIENT cannot move ID without loading or changing a session."
@@ -1686,6 +1790,8 @@ CONTEXT-BUFFER is passed to `acp-make-client'."
           :notification-sender #'magent-acp--notification-sender
           :response-sender #'magent-acp--response-sender)))
     (push (cons magent-acp--local-control-plane-key t) client)
+    (push (cons :steer #'magent-acp-steer) client)
+    (push (cons :steer-ready-p #'magent-acp--steer-ready-p) client)
     (push (cons :workspace-blocker #'magent-acp--workspace-blocker) client)
     (push (cons :change-workspace #'magent-acp-change-workspace) client)
     client))
