@@ -1250,7 +1250,9 @@ the sampler return value."
             :stream (magent-sampling-request-stream request)
             :metadata (magent-sampling-request-metadata request)
             :callback (lambda (event)
-                        (unless (magent-agent-loop--aborted-p loop)
+                        ;; Only resuming this provider's continuation reopens
+                        ;; its callback.  A fresh sample owns a new callback.
+                        (unless (or terminal-event-seen (magent-agent-loop--aborted-p loop))
                           (when-let* (((memq (magent-sampling-event-type event)
                                              '(tool-call-batch-end error)))
                                       (continuation
@@ -1271,17 +1273,18 @@ the sampler return value."
                             ;; Every normalized provider event proves forward
                             ;; progress.  Restart the inactivity window before
                             ;; applying the event, while LOOP is still active.
-                            (unless terminal-event-seen
-                              (magent-agent-loop--schedule-request-timeout
-                               loop original-callback)))
+                            (magent-agent-loop--schedule-request-timeout
+                             loop original-callback))
                           (magent-agent-loop-apply-event loop event)
                           (when original-callback
                             (funcall original-callback event)))))))
       (let ((handle (funcall sampler loop-request)))
-        (setf (magent-agent-loop-request-handle loop) handle)
-        (unless terminal-event-seen
-          (magent-agent-loop--schedule-request-timeout
-           loop original-callback))
+        ;; A synchronous sampler can already have started a fresh request.
+        (when (eq request (magent-agent-loop-request loop))
+          (setf (magent-agent-loop-request-handle loop) handle)
+          (unless terminal-event-seen
+            (magent-agent-loop--schedule-request-timeout
+             loop original-callback)))
         handle))))
 
 (provide 'magent-agent-loop)

@@ -452,7 +452,7 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                         (native-messages nil)
                         (reasoning-item nil)
                         (sampling-count 0)
-                        loop)
+                        pending-steer loop)
                    (cl-labels
                        ((current-turn-id
                           ()
@@ -613,12 +613,50 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                             (setf (magent-thread-item-content assistant-item) "")
                             (magent-session-save-deferred-for-session
                              session request-scope)))
+                        (sampling-limit-p
+                          ()
+                          (and (numberp magent-max-sampling-requests)
+                               (> magent-max-sampling-requests 0)
+                               (>= sampling-count magent-max-sampling-requests)))
+                        (steer
+                          (&optional text blocks success failure)
+                          ;; A call without input probes this exact, live turn.
+                          (when (and (not pending-steer)
+                                     (not (sampling-limit-p))
+                                     (magent-agent--request-live-p live-p)
+                                     (not (magent-agent-loop--aborted-p loop))
+                                     (memq (magent-agent-loop-status loop)
+                                           '(running streaming reasoning tool-pending)))
+                            (when text
+                              (setq pending-steer (list text blocks success failure)))
+                            t))
+                        (reject-steer
+                          ()
+                          (when pending-steer
+                            (let ((failure (nth 3 pending-steer)))
+                              (setq pending-steer nil)
+                              (with-demoted-errors "Magent Steer callback: %S"
+                                (funcall failure "Turn stopped before Steer was applied")))))
+                        (apply-steer
+                          ()
+                          ;; A paused provider continuation still has the old
+                          ;; prompt.  Rebuild from completed ledger items instead.
+                          (when (magent-agent-loop-tool-continuation loop)
+                            (magent-agent-loop-set-tool-continuation loop nil)
+                            (magent-agent-loop--abort-request-handle
+                             (magent-agent-loop-request-handle loop)))
+                          (pcase-let ((`(,text ,blocks ,success ,_) pending-steer))
+                            (magent-thread-record-message
+                             (magent-session-thread-ledger session) (current-turn-id)
+                             'user text nil (list :source 'steer :content-blocks blocks))
+                            (setq pending-steer nil)
+                            (with-demoted-errors "Magent Steer callback: %S"
+                              (funcall success (current-turn-id)))
+                            (magent-session-save-deferred-for-session session request-scope)
+                            (magent-request-context-notify request-state 'user-message :text text)))
                         (continue-turn
                           (outcome)
-                          (if (and (numberp magent-max-sampling-requests)
-                                   (> magent-max-sampling-requests 0)
-                                   (>= sampling-count
-                                       magent-max-sampling-requests))
+                          (if (sampling-limit-p)
                               (let ((failure-message
                                      (format
                                       "Maximum sampling requests reached for this turn (%d)"
@@ -630,6 +668,9 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                                        :sampling-count sampling-count
                                        :continuation-reason
                                        (plist-get outcome :reason))))
+                            ;; A stream retry still belongs to the same sample.
+                            (when (and pending-steer (not (plist-get outcome :retry)))
+                              (apply-steer))
                             (let ((continuation
                                    (magent-agent-loop-tool-continuation loop)))
                               (magent-log
@@ -666,18 +707,19 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                                 (setf (magent-agent-loop-request loop)
                                       (request-for-current-session))
                                 (sample)))))
-                        (finish-streaming
-                          ()
-                          (close-reasoning))
-                        (finish-turn
-                          (status response &optional metadata)
-                          (finish-streaming)
+                        (emit-request-end
+                          (status)
                           (magent-lifecycle-events-emit
                            'llm-request-end
                            :context context
                            :status status
                            :backend (and backend (gptel-backend-name backend))
-                           :model (format "%s" model))
+                           :model (format "%s" model)))
+                        (finish-turn
+                          (status response &optional metadata)
+                          (reject-steer)
+                          (close-reasoning)
+                          (emit-request-end status)
                           (when owns-context
                             (magent-lifecycle-events-end-turn context status))
                           (record-assistant-terminal status response metadata)
@@ -709,9 +751,17 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                                    :metadata '(:reason empty-completion))
                                   (finish-turn 'failed message
                                                '(:reason empty-completion)))
-                              (magent-request-context-notify
-                               request-state 'assistant-complete :text result)
-                              (finish-turn 'completed result))))
+                              ;; A retry may have spent the last request.
+                              ;; Keep its valid answer and reject only Steer.
+                              (if (and pending-steer (not (sampling-limit-p)))
+                                  (progn
+                                    (close-reasoning)
+                                    (close-assistant 'commentary)
+                                    (emit-request-end 'completed)
+                                    (continue-turn '(:reason steer)))
+                                (magent-request-context-notify
+                                 request-state 'assistant-complete :text result)
+                                (finish-turn 'completed result)))))
                         (handle-event
                           (event)
                           (when (magent-agent--request-live-p live-p)
@@ -782,12 +832,7 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                                            'textual-dsml)
                                    (rollback-current-sample-text))
                                  (close-assistant 'commentary)
-                                 (magent-lifecycle-events-emit
-                                  'llm-request-end
-                                  :context context
-                                  :status 'tool-calls
-                                  :backend (and backend (gptel-backend-name backend))
-                                  :model (format "%s" model))
+                                 (emit-request-end 'tool-calls)
                                  (magent-agent-loop-dispatch-tool-calls
                                   loop
                                   (magent-agent-loop-create-orchestrator
@@ -843,7 +888,10 @@ The tool calling loop is managed by `magent-agent-loop'.  This function:
                             :event-context context
                             :owns-event-context-p owns-context
                             :turn-id (magent-request-context-turn-id request-state)
+                            :metadata (list :steer #'steer)
                             :sampler #'magent-sampling-gptel-sample))
+                     (magent-agent-loop-abort-controller-register
+                      (magent-agent-loop-abort-controller loop) #'reject-steer)
                      (sample)
                      loop))))))
       (error

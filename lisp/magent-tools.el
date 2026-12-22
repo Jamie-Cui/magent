@@ -1934,6 +1934,20 @@ When IDS is nil, return all jobs in chronological creation order."
                (funcall on-complete status result)))
          on-complete)))))
 
+(defun magent-tools-agent-job-cancel-token (job)
+  "Return an opaque token only for the current cancellable turn of JOB."
+  (let ((runtime (magent-agent-job-runtime (magent-agent-job-id job))))
+    (and (eq (magent-agent-job-status job) 'running)
+         (eq job (plist-get runtime :job))
+         (functionp (plist-get runtime :cancel-turn))
+         (plist-get runtime :turn-token))))
+
+(defun magent-tools-cancel-agent-job (job token)
+  "Interrupt only the running turn of JOB previously identified by TOKEN."
+  (when (and token (eq token (magent-tools-agent-job-cancel-token job)))
+    (let ((runtime (magent-agent-job-runtime (magent-agent-job-id job))))
+      (funcall (plist-get runtime :cancel-turn) "Cancelled by user"))))
+
 (defun magent-tools--agent-job-start
     (job agent prompt child-session parent-context parent-session)
   "Start JOB using AGENT and PROMPT under PARENT-CONTEXT and PARENT-SESSION.
@@ -2003,6 +2017,7 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
            :event-context subagent-context)))
          (job-id (magent-agent-job-id job))
          (runtime (list :session child-session :agent agent :cancel nil
+                        :job job :turn-token (make-symbol "child-turn") :cancel-turn nil
                         :context subagent-context)))
     (cl-labels
         ((active-p ()
@@ -2016,7 +2031,8 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
                           parent-context child-request-context agent child-session)))))
          (finish (status text &optional proposal)
            (when (active-p)
-             (setf (plist-get runtime :cancel) nil)
+             (setf (plist-get runtime :cancel) nil
+                   (plist-get runtime :cancel-turn) nil)
              (when proposal
                (let ((metadata (magent-agent-job-metadata job)))
                  (setf (alist-get 'codex-edit-proposal metadata) proposal
@@ -2076,7 +2092,8 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
                     job agent prompt parent-context parent-scope
                     #'codex-session #'finish))))
             (when (active-p)
-              (setf (plist-get runtime :cancel) cancel))
+              (setf (plist-get runtime :cancel) cancel
+                    (plist-get runtime :cancel-turn) (and (functionp cancel) #'cancel-turn)))
             (magent-tools--register-cancel-cleanup
              (lambda () (cancel-turn "Parent request was aborted"))))
         (error

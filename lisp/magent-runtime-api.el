@@ -1051,6 +1051,19 @@ session's selected user-facing agent."
   "Return queued turn count, optionally for RUNTIME-SESSION."
   (magent-runtime-queue-length runtime-session))
 
+(defun magent-runtime-steer-handler (runtime-session submission-id)
+  "Return the live Steer handler for RUNTIME-SESSION and SUBMISSION-ID.
+Probe without arguments, or pass text, blocks, success and failure callbacks.
+A non-nil result holds the input until the next model request boundary."
+  (when-let* ((submission (magent-runtime-queue-active-submission runtime-session))
+              ((equal submission-id (magent-runtime-submission-id submission)))
+              ((magent-runtime-api--submission-live-p submission))
+              (loop (magent-runtime-submission-handle submission))
+              ((magent-agent-loop-p loop))
+              (handler (plist-get (magent-agent-loop-metadata loop) :steer))
+              ((funcall handler)))
+    handler))
+
 (defun magent-runtime-cancel-submission (runtime-session submission-id)
   "Cancel exact SUBMISSION-ID owned by RUNTIME-SESSION.
 Return non-nil when an active or queued submission was cancelled."

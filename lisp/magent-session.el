@@ -1807,37 +1807,49 @@ multipart media parts, not as prompt text."
          parts)))
     (string-trim (mapconcat #'identity (nreverse parts) "\n"))))
 
-(defun magent-session--turn-content-blocks (turn)
-  "Return structured user content blocks recorded for TURN, or nil."
-  (let* ((item (magent-thread-turn-message-item turn 'user))
+(defun magent-session--turn-content-blocks (turn &optional message)
+  "Return MESSAGE's blocks, defaulting to TURN's initial user input."
+  (let* ((item (or message (magent-thread-turn-message-item turn 'user)))
          (item-metadata (and item (magent-thread-item-metadata item))))
     (or (magent-session--metadata-value item-metadata :content-blocks)
-        (magent-session--metadata-value
-         (magent-thread-turn-metadata turn) :content-blocks))))
+        (unless message
+          (magent-session--metadata-value
+           (magent-thread-turn-metadata turn) :content-blocks)))))
 
-(defun magent-session--turn-user-content (turn)
-  "Return TURN's prompt-visible user content."
+(defun magent-session--turn-user-content (turn &optional message)
+  "Return prompt-visible content for MESSAGE or TURN's initial user input."
   (or (when-let* ((content-blocks
-                   (magent-session--turn-content-blocks turn)))
+                   (magent-session--turn-content-blocks turn message)))
         (magent-session-content-blocks-to-prompt content-blocks))
-      (magent-session--turn-message-content turn 'user)
-      (magent-thread-turn-input turn)))
+      (when-let* ((item (or message (magent-thread-turn-message-item turn 'user))))
+        (magent-thread-item-content item))
+      (unless message (magent-thread-turn-input turn))))
 
-(defun magent-session--turn-image-parts (turn scope)
-  "Return resolvable TURN images as gptel multipart media plists.
+(defun magent-session--turn-image-parts (turn scope &optional message)
+  "Return images from MESSAGE or TURN's initial input in SCOPE for gptel.
 Images whose stored file disappeared are skipped: the conversation text still
 records that an image was attached, but the model request must not fail."
   (let ((session-id (magent-thread-turn-thread-id turn)))
     (when (and (stringp session-id)
                (or (eq scope 'global) (stringp scope)))
       (let (parts)
-        (dolist (block (append (magent-session--turn-content-blocks turn) nil))
+        (dolist (block (append (magent-session--turn-content-blocks turn message) nil))
           (when (magent-session--content-block-image-p block)
             (when-let* ((file (magent-session-media-file scope session-id block)))
               (push (list :media file
                           :mime (magent-session--content-block-image-mime block))
                     parts))))
         (nreverse parts)))))
+
+(defun magent-session--user-prompt-entry (session turn &optional message)
+  "Build a provider entry for MESSAGE or the initial input of SESSION's TURN."
+  (let ((text (magent-session--content-to-string
+               (magent-session--turn-user-content turn message))))
+    (unless (string-empty-p text)
+      (let ((media (magent-session--turn-image-parts
+                    turn (or (magent-session--scope-for-thread session) 'global)
+                    message)))
+        (cons 'prompt (if media (list text :media media) text))))))
 
 (defun magent-session--tool-prompt-entry (item)
   "Return a gptel prompt-list tool plist for ledger ITEM."
@@ -1998,19 +2010,17 @@ Later queued submissions are excluded from the active request."
     (dolist (turn turns)
       (unless stop
         (when (magent-session--turn-include-p turn current)
-          (let ((user-text (magent-session--content-to-string
-                            (magent-session--turn-user-content turn))))
-            (unless (string-empty-p user-text)
-              (let ((media (magent-session--turn-image-parts
-                            turn (or (magent-session--scope-for-thread session)
-                                     'global))))
-                (push (if media
-                          (cons 'prompt (list user-text :media media))
-                        (cons 'prompt user-text))
-                      entries)))
+          (let ((initial (magent-thread-turn-message-item turn 'user)))
+            (when-let* ((input (magent-session--user-prompt-entry session turn)))
+              (push input entries))
             (dolist (item (magent-thread-turn-items turn))
               (pcase (magent-thread-item-type item)
                 ('message
+                 (when-let* (((eq (magent-thread-item-role item) 'user))
+                             ((not (eq item initial)))
+                             ((eq (magent-thread-item-status item) 'completed))
+                             (input (magent-session--user-prompt-entry session turn item)))
+                   (push input entries))
                  (when (and (eq (magent-thread-item-role item) 'assistant)
                             (eq (magent-thread-item-status item) 'completed)
                             (not (eq (magent-session--metadata-value
