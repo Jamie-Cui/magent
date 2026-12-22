@@ -70,7 +70,7 @@ Magent 遵循 [[https://semver.org/][Semantic Versioning 2.0.0]]。一次 releas
 - canonical tool names、arguments、approval behavior 和 result contracts；
 - 支持的 session 与 Action persistence formats，包括旧 release 创建的 session
   是否仍可读取；
-- 文档化的 agent-shell/ACP frontend behavior；以及
+- 文档中说明的 agent-shell 和 agent-chat 通过 ACP 使用 Magent 的行为，以及
 - 最低支持的 Emacs 和 direct package dependency versions。
 
 提高最低 runtime 或 dependency version 属于 breaking change。包含 ~--~ 的内部

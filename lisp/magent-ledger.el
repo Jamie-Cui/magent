@@ -1411,14 +1411,17 @@ Return nil when BODY alone exceeds the configured session quota."
     (nreverse ids)))
 
 (defun magent-tool-output-spill-fork-session
-    (scope source-session-id target-session-id result-ids)
-  "Copy RESULT-IDS in SCOPE from SOURCE-SESSION-ID to TARGET-SESSION-ID.
+    (scope source-session-id target-session-id result-ids &optional source-scope target-root)
+  "Copy RESULT-IDS from SOURCE-SESSION-ID to TARGET-SESSION-ID in SCOPE.
+SOURCE-SCOPE defaults to SCOPE.  TARGET-ROOT optionally stages the copy.
 Missing source spills are already unavailable to the source session and are
 therefore logged and skipped.  Any other copy failure removes the exact target
 spill directory before propagating the error."
-  (unless (equal source-session-id target-session-id)
+  (unless (and (equal source-session-id target-session-id)
+               (equal (or source-scope scope) scope))
     (let ((source-directory
-           (magent-tool-output-spill--directory-path scope source-session-id))
+           (magent-tool-output-spill--directory-path (or source-scope scope) source-session-id))
+          (magent-session-directory (or target-root magent-session-directory))
           (target-directory nil)
           completed)
       (unwind-protect

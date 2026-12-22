@@ -15,7 +15,7 @@ actor User
 package "Emacs runtime" {
   [buffers / modes / project]
   [Magit / org / xref / LSP]
-  [agent-shell]
+  [agent-shell\nagent-chat] as UI
 }
 
 package "Magent" {
@@ -40,9 +40,9 @@ package "Project / local system" {
   [.magent overlays]
 }
 
-User --> [agent-shell]
+User --> UI
 User --> [magent-action.el\nworkflow + registry + invocation] : interactive M-x
-[agent-shell] --> [magent-acp.el\nin-process ACP]
+UI --> [magent-acp.el\nin-process ACP]
 [magent-acp.el\nin-process ACP] --> [runtime API / queue] : plain prompt
 [magent-acp.el\nin-process ACP] --> [magent-action.el\nworkflow + registry + invocation] : slash command
 [magent-action.el\nworkflow + registry + invocation] --> [runtime API / queue] : turn / workflow step
@@ -73,7 +73,7 @@ skinparam monochrome true
 skinparam shadowing false
 
 actor User
-participant "agent-shell" as UI
+participant "agent-shell\nagent-chat" as UI
 participant "magent-acp.el" as ACP
 participant "magent-action.el" as Action
 participant "magent-runtime-api.el" as Runtime

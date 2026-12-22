@@ -10,7 +10,7 @@ Thank you for your interest in contributing to magent! This guide will help you 
 Magent's Codex-style agent workflow alignment is implemented as a durable child-agent/job lifecycle. Before changing agent lifecycle behavior, read and update ~docs/AGENT_JOBS.org~.
 
 The lifecycle surface is ~spawn_agent~, ~send_agent_message~, ~wait_agent~,
-~list_agents~, and ~close_agent~. Agent-shell renders compact lifecycle updates,
+~list_agents~, and ~close_agent~. Both frontends receive compact updates through ACP,
 while full state persists under the parent session's ~agent-jobs~ data. Codex
 sandboxing, seatbelt, bubblewrap, and shell isolation parity are out of scope.
 
@@ -22,9 +22,13 @@ sandboxing, seatbelt, bubblewrap, and shell isolation parity are out of scope.
 - compat 30.1+
 - yaml 1.0+
 - acp 0.13.1+
-- agent-shell 0.66.1+
 - package-lint (development only)
 - ripgrep or Git (for grep tool tests; ripgrep is preferred)
+
+Both frontends are optional. Install ~agent-shell~ 0.66.1+ to run the full
+integration suite. Without it, only tests that exercise the real shell skip.
+~make test-unit~ always checks startup in a fresh Emacs with neither frontend
+on the load path.
 
 ** Building
 

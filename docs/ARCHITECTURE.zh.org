@@ -9,7 +9,8 @@ Magent 是一个 Emacs-native 的 AI coding agent。它的核心设计判断是�
 系统边界刻意保持清晰：
 
 - Magent 自己执行的轮次通过 ~gptel-request~ 调用模型。可选的 Codex 子任务通过 ~magent-codex.el~ 建立 ACP 连接，使用 Codex 的模型和工作区读取工具。Magent 通过自己的文件工具应用修改提案。
-- 会话式交互只支持 ~agent-shell~，中间由进程内 ACP adapter 连接。显式注册的 Action 也可以暴露受信任的 ~M-x~ command wrapper，但不会因此形成第二套会话 frontend。
+- 可选前端 ~agent-shell~ 和 ~agent-chat~ 通过同一个进程内 ACP 适配器连接 Magent。
+  已注册的 Action 也可以提供受信任的 ~M-x~ 命令。
 - Agent 执行、Action Invocation、工具编排、权限决策、会话、技能、能力解析和 child-agent jobs 由 Magent 自己管理。
 - Codex 风格的 seatbelt、bubblewrap、sandbox 和 shell isolation 不在范围内。Magent 的 permission 是工作流确认和审计，不是 OS 安全边界。
 
@@ -18,12 +19,18 @@ Magent 是一个 Emacs-native 的 AI coding agent。它的核心设计判断是�
 #+caption: Magent architecture boundary
 [[file:assets/img/diagrams/architecture-boundary.svg]]
 
-这个结构让替换点保持可见。换 provider 应该局限在 ~magent-sampling-gptel.el~ 和 gptel 配置里；换 frontend 应该局限在 ~magent-agent-shell.el~、~magent-acp.el~ 和 ~magent-runtime-api.el~ 附近；Action registration、Workflow、Step 或 Invocation 的修改应该通过 ~magent-action.el~，isolated Action persistence 属于 ~magent-action-session.el~，交互 viewer 属于 ~magent-action-session-view.el~；其余持久化和恢复修改应该通过 ledger/session 模块；工具策略应该通过 permission 和 orchestrator 模块。
+模型服务相关的修改集中在 ~magent-sampling-gptel.el~ 和 gptel 配置中。
+两个前端都向 ~magent-acp.el~ 发送 ACP 请求，并共用运行时的会话和提交接口。
+只有 agent-shell 使用 ~magent-agent-shell.el~ 提供的配置和上下文兼容处理。
+
+~magent-action.el~ 管理 Action 的注册、工作流、步骤和调用。独立 Action 会话的持久化和
+查看分别由 ~magent-action-session.el~ 和 ~magent-action-session-view.el~ 负责。
+其他会话的持久化和恢复由 ledger 和 session 模块负责，工具策略由权限和编排模块执行。
 
 ** TRAMP locality 契约
 
 Remote project 只改变 resource 所在位置，不改变 Magent control plane
-所在主机。agent-shell UI、进程内 ACP placeholder、gptel transport、runtime
+所在主机。会话前端、进程内 ACP placeholder、gptel transport、runtime
 queue、ledger/session persistence、Action control flow、Doctor、skill 安装、
 child-agent coordination、~emacs_read~、~emacs_eval~、~emacs_eval_live~ 与
 ~web_search~ 都留在本机。Remote session key 的规范化不会探测 TRAMP
@@ -102,8 +109,10 @@ manifest 和 package data recipe。
 
 ** UI 与 Runtime API
 
-~magent-agent-shell.el~ 注册 agent-shell 配置。 ~magent-acp.el~ 处理 ACP 文本、资源和
-内联图片。会话保存用户输入以便回放，本地 ~file://~ 资源还提供路径，用于查找项目指令和解析能力。
+~M-x magent-start~ 使用 ~magent-agent-shell.el~ 提供的配置启动 agent-shell。
+在 ~M-x agent-chat~ 中选择 Magent 时使用 agent-chat 自己的配置。
+两个前端都调用 ~magent-acp-make-client~ 创建客户端。
+~magent-acp.el~ 处理 ACP 文本、资源和内联图片。会话保存用户输入以便回放，本地 ~file://~ 资源还提供路径，用于查找项目指令和解析能力。
 
 ACP 通过 ~magent-action.el~ 分派已注册的斜杠命令。普通提示和 Action 的 agent Step
 都提交给 ~magent-runtime-api.el~ ，直接执行的 Action 可以在队列之外完成。
@@ -184,7 +193,7 @@ session 私有、带 TTL/quota 的 spill，只能凭 opaque id 通过 ~read_tool
 #+caption: One Magent agent turn
 [[file:assets/img/diagrams/one-magent-turn.svg]]
 
-1. 用户 prompt 通过 agent-shell 进入 ACP ~session/prompt~ request。
+1. 两个前端都通过 ACP ~session/prompt~ 请求发送用户输入。
 2. ACP 按 runtime session 的精确 scope 解析已注册 slash command projection；未知 slash input 仍作为普通 prompt。
 3. 对应 Action 进入 ~magent-action.el~，执行参数处理、feature preflight 和 session-policy 设置，然后启动 generator-backed Workflow。Process 和 callback Step 不进入 agent queue；agent 与 terminal Answer Step 进入 ~magent-runtime-api.el~，普通 prompt 则直接进入同一 API。
 4. ~magent-runtime-api.el~ 先解析 request-local agent 和精确 tool set，把全部执行输入冻结到唯一的 ~magent-request-context~，再记录 queued turn 和 completed user item；submission 本身只保留 queue lifecycle、精确 runtime session 与该 context。
@@ -206,7 +215,7 @@ session 私有、带 TTL/quota 的 spill，只能凭 opaque id 通过 ~read_tool
 #+caption: Magent functional layers
 [[file:assets/img/diagrams/functional-layers.svg]]
 
-从功能面看，Magent 可以按四条主线使用。第一条是 coding assistant：读代码、搜代码、改文件、跑测试、解释错误、生成 commit/PR 风格总结。第二条是 Emacs runtime assistant：普通 live inspection 使用 ~emacs_read~，只有显式批准的任意 live operation 才使用 ~emacs_eval_live~。第三条是 agent workflow：用 skills、capabilities 和 child-agent jobs 固化或拆分任务。第四条是 explicit Action workflow：从 agent-shell slash input 或已暴露的 ~M-x~ command wrapper 调用同一个 registered Action。Action 可以复用当前 conversation，也可以创建 isolated durable session；Doctor 是内置的 isolated 示例。
+从功能面看，Magent 可以按四条主线使用。第一条是 coding assistant：读代码、搜代码、改文件、跑测试、解释错误、生成 commit/PR 风格总结。第二条是 Emacs runtime assistant：普通 live inspection 使用 ~emacs_read~，只有显式批准的任意 live operation 才使用 ~emacs_eval_live~。第三条是 agent workflow：用 skills、capabilities 和 child-agent jobs 固化或拆分任务。第四条是 explicit Action workflow：两个前端的斜杠命令和已注册的 ~M-x~ 命令都能调用同一个 Action。Action 可以复用当前 conversation，也可以创建 isolated durable session；Doctor 是内置的 isolated 示例。
 
 因此 Magent 的功能设计不只是“一个聊天框和若干工具”。它把 Emacs 工作流切成可被 agent 调用、审计、恢复并投影回 UI 的动作。
 
@@ -237,15 +246,10 @@ Invocation 会先锁定 terminal result 再执行 cleanup，因此 Step 失败�
 拥有的 submission，避免同步取消 callback 覆盖原始失败，或在 ACP 完成后继续工作。
 Finalization error 是 terminal failure，不会伪装成成功结果。
 
-~magent-skills.el~ 还拥有 frontend-neutral、scope-aware 的 skill descriptors。ACP
-会把每个 instruction descriptor 投影成 ~$name~，agent-shell 将其显示为
-~/$name~，分派时则作为带显式 skill selection 的普通 runtime turn。该路径不要求
-Action Invocation lifecycle，也不会进入 Action registry。Project agent、skill、
-capability 与 Action definitions 都携带 canonical project scope 并保留在各自
-registry 中，不再维护平行的 skill catalog snapshot。ACP 的发现、分派和 request
-execution 都按 runtime session 的精确 scope 解析，因此多个 project session 可以
-安全共存。未来 frontend 可以消费同一 descriptor API，同时把 command projections
-和 skills 展示为两个独立入口。
+~magent-skills.el~ 按作用域提供技能描述。ACP 以 ~$name~ 发布技能。
+在任一前端提交 ~/$name~ 都会启动选用该技能的普通轮次。技能独立于 Action 注册表
+和调用流程。各项目的 agent、技能、能力和 Action 定义按规范化的项目作用域保留。
+ACP 的发现、分派和请求执行都按当前会话的作用域解析，多个项目可以并行工作。
 
 ~magent-action-session.el~ 为 ~:session-policy 'isolated~ 的 Action 提供持久化、
 ledger 记录和取消；~magent-action-session-view.el~ 单独负责交互式列表与查看。
@@ -297,7 +301,8 @@ Magent 更接近 “gptel + stateful agent runtime”，不是 gptel 的替代�
 实际开发时应保留这些边界：
 
 - Provider 工作留在 gptel 和 ~magent-sampling-gptel.el~ 。
-- 受支持的 frontend 工作放进 ~magent-agent-shell.el~ ，不要放进不受支持的 UI 文件。
+- 交互由各前端负责，ACP 消息转换放在 ~magent-acp.el~ ，共享运行逻辑放在
+  ~magent-runtime-api.el~ 。
 - durable workflow state 留在 ledger。
 - child-agent 行为保持和 ~docs/AGENT_JOBS.org~ 一致。
 - 把 permission 视为确认/审计工作流，而不是 sandbox 安全。

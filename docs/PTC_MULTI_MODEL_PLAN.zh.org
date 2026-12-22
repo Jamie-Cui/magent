@@ -57,9 +57,9 @@ exact allowlist 和 phase profile 得到有效能力集，再投影成：
     +-- SDK projection ----------> system prompt 中的稳定工具 SDK
 #+end_src
 
-~gptel-request~ 继续拥有 provider、HTTP 和 SSE plumbing；agent-shell + ACP 继续是
-唯一支持的 conversational frontend；本计划不引入 Codex sandbox、seatbelt、
-bubblewrap 或 shell isolation。
+~gptel-request~ 继续负责 provider、HTTP 和 SSE。agent-shell 和 agent-chat
+共用进程内 ACP 接口。本计划不引入 Codex sandbox、seatbelt、bubblewrap 或 shell
+isolation。
 
 * 目标与非目标
 

@@ -8,7 +8,8 @@
 
 An Emacs Lisp AI coding agent with multi-agent architecture, permission-based
 tool access, an Elisp-native slash-command extension API through
-~magent-action~, and LLM integration via [[https://github.com/karthink/gptel][gptel]].
+~magent-action~, and LLM integration via [[https://github.com/karthink/gptel][gptel]]. Use ~agent-shell~ or ~agent-chat~
+to talk to Magent through the same in-process ACP client.
 
 homepage: https://jamie-cui.github.io/magent/
 
@@ -25,10 +26,10 @@ instructions using the same job ID. Magent saves each job with the parent
 conversation. By default, children run in Magent's gptel-backed loop. The
 optional Codex executor runs project tasks through ACP.
 
-#+CAPTION: Magent architecture boundary with agent-shell and explicit command entry paths
+#+CAPTION: Magent entry points through agent-shell, agent-chat, and interactive commands
 [[file:docs/assets/img/diagrams/architecture-boundary.svg]]
 
-See [[file:docs/UI_BACKENDS.org][docs/UI_BACKENDS.org]] for the supported agent-shell frontend boundary.
+See [[file:docs/UI_BACKENDS.org][Frontends and sessions]] for startup commands, session settings, and forks.
 
 * ~magent-action~ vs Skills in Emacs
 
@@ -39,7 +40,7 @@ define the same thing:
 |------------------------+------------------------------------------------------------------------+------------------------------------------------------------------|
 | Primary role           | An explicit Emacs or slash-command action                              | Reusable model instructions                                      |
 | Definition             | Trusted Elisp registered with ~magent-action-register~                   | A data-only ~SKILL.md~ file                                        |
-| Activation             | The user enters ~/name~ or selects it from agent-shell                    | The user enters ~/$name~, selects it, or a capability activates it |
+| Activation             | The user submits ~/name~ in either frontend                              | The user enters ~/$name~, selects it, or a capability activates it |
 | Owns                   | Arguments, requirements, session policy, Steps, and multi-step control | Model context and workflow guidance                              |
 | Project trust boundary | Action Workflows are trusted installed Elisp                           | Project skill Markdown never executes code                       |
 
@@ -49,21 +50,19 @@ while handling requests. Use both when an explicit Action
 should activate reusable expertise: an agent Step can select skills with
 ~:skills~ and expose its exact provider tool set with ~:tools~.
 
-ACP advertises every visible instruction skill as ~/$name~ in agent-shell.
+In either frontend, use ~/skills~ to list the available instruction skills.
 Skills are never projected into the Action registry: ~/$name~ selects
 instruction data for one ordinary turn, while ~/name~ invokes a registered
 Action. Markdown never receives trusted Elisp execution authority.
 
 ~magent-action~ therefore makes slash commands first-class, explicit user
 actions.  Your init file or another trusted Elisp package can register an Action
-through the public ~magent-action-register~ API without changing the agent-shell
-or ACP integration. Every Action owns one generator-backed Elisp Workflow;
-managed agent, process, and callback Steps provide asynchronous suspension,
-cancellation, progress, and activity recording.
+through the public ~magent-action-register~ API. Both frontends discover the
+registered commands through ACP. Every Action owns one generator-backed Elisp
+Workflow. Managed agent, process, and callback Steps provide asynchronous
+suspension, cancellation, progress, and activity recording.
 
-Registered commands are advertised to agent-shell and can be invoked as slash
-input or selected from agent-shell's slash menu.  The complete
-~use-package~ example below registers ~/ask-name~; see
+The ~use-package~ example below registers ~/ask-name~. See
 [[file:docs/COMMANDS.org][docs/COMMANDS.org]] for the full command API and lifecycle.
 
 * Requirements
@@ -73,8 +72,11 @@ input or selected from agent-shell's slash menu.  The complete
 - [[https://elpa.gnu.org/packages/compat.html][compat]] 30.1+
 - [[https://elpa.gnu.org/packages/yaml.html][yaml]] 1.0+
 - acp 0.13.1+
-- agent-shell 0.66.1+
 - [[https://github.com/BurntSushi/ripgrep][ripgrep]] or Git (for the ~grep~ tool; ripgrep is preferred)
+
+For interactive conversations, install ~agent-shell~ 0.66.1+ or ~agent-chat~
+with Magent support. You can install either or both. Magent requires ~acp~
+and works without a frontend for headless use.
 
 * Installation
 
@@ -88,14 +90,22 @@ M-x package-refresh-contents RET
 M-x package-install RET magent RET
 #+end_example
 
-With ~use-package~:
+With ~use-package~, the core setup is the same for either frontend.
 
 #+begin_src elisp
-(use-package magent
-  :ensure t
-  :config
+(use-package magent :ensure t)
+#+end_src
+
+Install your preferred frontend separately. For agent-shell, you can run
+~M-x package-install RET agent-shell RET~. If you also want Magent in the
+~M-x agent-shell~ picker, add this after your Magent setup.
+
+#+begin_src elisp
+(with-eval-after-load 'agent-shell
   (magent-agent-shell-ensure-config))
 #+end_src
+
+~M-x magent-start~ and ~M-x agent-chat~ work without this picker registration.
 
 ** Manual Installation
 
@@ -104,7 +114,6 @@ Add the project to your Emacs load path:
 #+begin_src elisp
 (add-to-list 'load-path "/path/to/magent/lisp")
 (require 'magent)
-(magent-agent-shell-ensure-config)
 #+end_src
 
 ** Installing from Git with ~use-package~
@@ -120,7 +129,7 @@ specification:
        :rev "master"
        :lisp-dir "lisp")
   :ensure t
-  :after (agent-shell gptel)
+  :after gptel
   :demand t
   :custom
   ;; Uncomment to bypass ordinary checks; eval tools still require approval.
@@ -136,8 +145,6 @@ specification:
   (add-to-list 'magent-skill-directories
                (expand-file-name "skills" user-emacs-directory)
                t)
-
-  (magent-agent-shell-ensure-config)
 
   ;; Register /ask-name as an Elisp-native Magent Action.
   (magent-define-workflow my-magent-ask-name (invocation)
@@ -182,33 +189,30 @@ Magent delegates all LLM communication to [[https://github.com/karthink/gptel][g
 
 See [[https://github.com/karthink/gptel#configuration][gptel documentation]] for full provider setup (Anthropic, OpenAI, Ollama, etc.).
 
-Every backend and model registered with gptel is available from agent-shell's
-model selector, including models from different providers.  A selection is
-local to the Magent session and does not mutate global ~gptel-backend~ or
-~gptel-model~.  ~Auto~ clears the session override and shows the model currently
-resolved from the selected agent or gptel defaults.  Changes apply only to new
-submissions; active requests, queued submissions, and provider-native tool
-continuations keep the route frozen when they were submitted.
+Both frontends offer every model registered with gptel. A selection applies
+only to the current Magent session and leaves ~gptel-backend~ and ~gptel-model~
+unchanged. Choose ~Auto~ to use the selected agent's model or gptel's default.
+Changes apply to new submissions. Active requests, queued submissions, and
+tool continuations keep the model selected at submission.
 
-The only supported Magent frontend is agent-shell.  Magent supplies its own
-agent-shell configuration and in-process ACP client, so no external ACP
-command is required.  To start using Magent:
+** Start a conversation
 
-1. Visit a file in the project you want Magent to work on.
-2. Run ~M-x magent-start~.  This compatibility entry starts agent-shell with
-   Magent's in-process ACP config.  By default it prompts you to start a new
-   session or load one saved for the current project.  You can also run
-   ~M-x agent-shell~ and select Magent after registering the configuration as
-   shown in the installation examples above.
-3. Type a prompt at the bottom of the agent-shell buffer and press ~RET~ to
-   submit it.  Assistant responses, reasoning, tool calls, and permission
-   requests are streamed into the same buffer.
-4. Enter another prompt and press ~RET~ to continue the project-scoped session.
-   While a request is running, press ~C-c C-c~ to interrupt it.
+Visit a file in your project and choose a frontend. Both use Magent's
+in-process ACP client. No external Magent command is required.
 
-From a source buffer, use agent-shell's native ~M-x agent-shell-send-region~ or
-~M-x agent-shell-send-dwim~ commands.  In a Magent shell, use
-~M-x agent-shell-interrupt~ (normally ~C-c C-c~) to interrupt a request.
+- *agent-shell* — Run ~M-x magent-start~. By default, choose a new or saved
+  session for this project. You can also select Magent from ~M-x agent-shell~
+  after registering the configuration above. Type a prompt and press ~RET~.
+  Use ~C-c C-c~ to interrupt a request.
+- *agent-chat* — Run ~M-x agent-chat~ and choose Magent when prompted. The
+  command can reuse an existing conversation. To start fresh and choose
+  Magent explicitly, run ~C-u M-x agent-chat-new~. Write your prompt in the
+  draft window and run ~M-x agent-chat-submit~. Use ~M-x agent-chat-interrupt~
+  to stop the active turn.
+
+Try ~/skills~ to list the skills available in this session without calling
+the model. Then send a question about your project. Both frontends receive
+assistant text, tool activity, and permission requests through ACP.
 
 Magent accepts inline image prompts from any ACP frontend that advertises image
 input.  PNG, JPEG, WebP, and GIF payloads up to ~magent-inline-image-max-bytes~
@@ -216,10 +220,10 @@ are stored in the session's private media directory and sent to gptel as media
 parts for models that support media; other models still receive a text
 attachment marker.  Images survive ~session/load~ and session forks.
 
-TRAMP projects use the same entry point.  Visit a remote file or Dired
-directory, then run ~M-x magent-start~.  Magent keeps its control plane on the
-local Emacs host: agent-shell/ACP, gptel, sessions, Actions, child-agent
-coordination, and Emacs evaluation do not migrate to the remote machine.
+For a TRAMP project, start from a remote file or Dired buffer. For example,
+run ~M-x magent-start~ to open agent-shell there. The frontend, ACP, gptel,
+sessions, Actions, child-agent coordination, and Emacs evaluation stay on
+the local Emacs host.
 ~read_file~, ~write_file~, ~edit_file~, and ~glob~ use local Emacs file APIs
 through TRAMP.  Only ~bash~ and ~grep~ start project-host processes.  Search
 prefers ~rg~ and falls back to ~git grep --no-index --exclude-standard~ on that
@@ -245,7 +249,7 @@ Customize with ~M-x customize-group RET magent RET~. Key settings:
 | ~magent-default-agent~                         | ~"build"~                           | Default agent for new sessions                                                                 |
 | ~magent-default-effort~                        | ~nil~                                 | Default reasoning effort; nil/auto uses provider default                                       |
 | ~magent-default-thinking~                      | ~nil~                                 | Default thinking mode; nil/auto uses provider default, or explicitly enable/disable it          |
-| ~magent-agent-shell-session-strategy~          | ~prompt~                              | Prompt to start new or load a saved session; also supports ~new~ and ~latest~                     |
+| ~magent-agent-shell-session-strategy~          | ~prompt~                              | Choose a new or saved session in agent-shell only. Also accepts ~new~ and ~latest~                |
 | ~magent-action-enabled-builtins~               | ~(doctor)~                           | Optional isolated Action groups; changes refresh discovery for future invocations               |
 | ~magent-action-mode-line-mode~                 | ~nil~                                 | Show global running, failed, and completed Action counts with hover details                    |
 | ~magent-skill-directories~                     | ~user-emacs-directory/magent/skills/~ | Ordered user skill roots; later entries override earlier entries                               |
@@ -293,22 +297,25 @@ must appear exactly once in ~prompts/manifest.txt~.
 | ~agent-shell-send-region~         | Send the selected region through the active agent-shell backend      |
 | ~agent-shell-send-dwim~           | Send the context chosen by agent-shell                               |
 | ~agent-shell-interrupt~           | Interrupt the active agent-shell request                             |
+| ~agent-chat~                      | Reuse a conversation or select Magent when starting one              |
+| ~agent-chat-new~                  | Start fresh. Use a prefix argument to choose the backend             |
+| ~agent-chat-submit~               | Submit a draft or queue it while a turn is active                    |
+| ~agent-chat-interrupt~            | Interrupt the active turn and pause delivery of queued drafts        |
 | ~magent-toggle-bypass-permission~ | Toggle ordinary permission bypass; once-only eval approval remains  |
 
-Prompt text is entered directly in the agent-shell buffer, and Magent streams
-assistant responses, tool activity, permission prompts, and session updates
-back through agent-shell.
+Use the session options in your frontend to change future requests.
 
-Use agent-shell session options for per-session request settings.  Reasoning
-effort is exposed as agent-shell's thought level session option; use
-~agent-shell-set-session-thought-level~ to choose ~auto~, ~minimal~, ~low~,
-~medium~, ~high~, or ~xhigh~ for future turns in the current session. Use
-~agent-shell-set-session-config-option~ to select the independent ~Thinking
-mode~ option (~auto~, ~enabled~, or ~disabled~). Explicit ~disabled~ suppresses
-any configured effort and is sent only when the selected provider adapter has
-a guaranteed mapping. The
-~Automatic capabilities~ session option enables or disables contextual skill
-activation without affecting explicitly selected instruction skills.
+- In agent-shell, use ~M-x agent-shell-set-session-model~ to choose a model,
+  ~M-x agent-shell-set-session-thought-level~ for reasoning effort, and
+  ~M-x agent-shell-set-session-config-option~ for other settings.
+- In agent-chat, use ~M-x agent-chat-set-model~ to choose a model and
+  ~M-x agent-chat-set-option~ for other settings.
+
+Reasoning effort accepts ~auto~, ~minimal~, ~low~, ~medium~, ~high~, or ~xhigh~.
+The independent ~Thinking mode~ option accepts ~auto~, ~enabled~, or ~disabled~.
+Explicit ~disabled~ suppresses any configured effort and is sent only when
+the provider adapter has a guaranteed mapping. ~Automatic capabilities~
+controls contextual skill activation without affecting explicit selections.
 
 Agent-shell file mentions use ACP structured resource blocks. Magent persists
 those blocks with the turn and reconstructs their bodies as user-role context;
@@ -328,10 +335,14 @@ the session picker offers. Paths below are relative to ~magent-session-directory
 - Local directories without a project share the ~global~ scope. Their sessions live in ~global/~.
 
 Each session runs its prompts in order. Separate sessions can work concurrently,
-even in the same project. Use ~M-x agent-shell-fork~ to branch from the finished
-turns of a conversation while the source continues working. The fork inherits
-the selected agent, model route, effort, thinking mode, and automatic capability
-setting. Loading a saved session also restores these options.
+even in the same project. Use ~M-x agent-shell-fork~ or ~M-x agent-chat-fork~
+to branch from the finished turns while the source continues working.
+The fork inherits the selected agent, model route, effort, thinking mode,
+and automatic capability setting. Loading a saved session also restores
+these options.
+
+In agent-chat, ~M-x agent-chat-load-session~ opens a saved conversation and
+~M-x agent-chat-rename-session~ saves a new title.
 
 Permission decisions and sensitive tools are audited in the live ~*magent-audit*~
 buffer by default. Set ~magent-audit~ to nil to disable recording or to a file
@@ -344,17 +355,14 @@ meaning of an already queued or active request.
 
 ** Slash Commands And Skills
 
-Instruction skills can be selected as one-shot context for the next request.
-In agent-shell, submit ~/$name~ or select the skill from the slash menu.
-Selected skills are scoped to the active Magent session and are consumed by the
-next prompt.
+In either frontend, submit ~/$name optional instruction~ to apply a skill to
+one ordinary turn. Submit ~/name~ to invoke an Action. You can also pick an
+entry from agent-shell's slash menu.
 
-Elisp-native slash commands are registered through the public
-~magent-action-register~ API and can be selected from agent-shell's slash menu.
-By default, agent-shell advertises ten bundled
-commands: ~/explain~, ~/fix~, ~/init~, ~/review~, ~/test~,
-~/compact~, ~/continue~, ~/authority~, ~/skills~, and ~/doctor~. The five
-prompt commands own package Org resources and do not activate same-name skills.
+Magent advertises ten bundled slash commands through ACP by default.
+They are ~/explain~, ~/fix~, ~/init~, ~/review~, ~/test~, ~/compact~, ~/continue~,
+~/authority~, ~/skills~, and ~/doctor~. The five prompt commands use bundled
+Org resources and do not activate same-name skills.
 
 Doctor is an optional built-in Action group. Customize
 ~magent-action-enabled-builtins~, or use ~setopt~, to disable it at runtime:
@@ -364,19 +372,14 @@ Doctor is an optional built-in Action group. Customize
 (setopt magent-action-enabled-builtins nil)
 #+end_src
 
-The Action registry and active agent-shell command menus update immediately;
-an already running Action is allowed to finish. Trusted local extensions may
+Magent updates the registry and sends the revised command list to connected
+ACP clients immediately. A running Action can finish. Trusted local extensions may
 register additional user-layer Actions with ~magent-action-register~ and add
 request-local context through ~magent-context-provider-functions~.
 
-Every instruction skill in the exact session scope is advertised as ~/$name~.
-~/skills~ lists those descriptors locally. Submit ~/$name~ to select a skill
-for one normal turn; submit ~/name~ or select it from the slash menu to invoke
-an Action. See
-[[file:docs/COMMANDS.org][docs/COMMANDS.org]] for slash-command behavior and
-the third-party Action API. Action definitions and skill descriptors are
-resolved by canonical project scope, and agent-shell uses the exact session
-scope for both menus and dispatch.
+Magent resolves Actions and skills in the current session's scope for both
+discovery and dispatch. Use ~/skills~ to list the available skills locally.
+See [[file:docs/COMMANDS.org][Commands and Action workflows]] for slash commands and the third-party Action API.
 
 All skills are instruction-only and data-only. For executable extensions, use
 a trusted Elisp command or add a first-class tool to Magent's canonical tool
@@ -682,8 +685,8 @@ Tool availability is controlled by:
 
 * Isolated Maintenance Commands
 
-Magent-owned maintenance workflows share one Action spec between agent-shell
-slash input and their M-x wrappers:
+Maintenance workflows use the same Action definition for slash input in
+either frontend and for the corresponding ~M-x~ command.
 
 - ~/doctor~ or ~M-x magent-action-run-doctor~ collects bounded local diagnostics
   and sends one sanitized, tool-free analysis request. Use ~/doctor select~ or

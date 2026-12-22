@@ -20,7 +20,8 @@ Codex 在 SDK/app-server 边界暴露 thread event stream：
 Magent 保留同类工作流边界，但适配 Emacs：
 
 - Provider transport 仍然走 ~gptel-request~ 。
-- Magent loop 自己负责 tool dispatch、continuation outcome、abort 和 Emacs UI rendering；tool output 触发下一次 sampling，正常最终答复结束 turn；缺少最终正文时普通 turn 失败，符合条件的断流先进行有限重试。
+- Magent 负责工具分派、续接和取消，前端负责显示事件。工具输出触发下一次 sampling，
+  正常的最终答复结束轮次。缺少最终正文时普通轮次失败，符合条件的断流先进行有限重试。
 - 不引入 Codex sandbox、seatbelt、bubblewrap 或 shell isolation parity。
 
 Codex 中最接近的参考点是 SDK event names、core sampling loop、app-server event conversion 和 thread status shape。Magent 借鉴的是事件边界和 turn/item 生命周期，不复制 Codex 的隔离和 app-server runtime。
@@ -135,21 +136,27 @@ Prompt reconstruction 是 ledger-driven。知道 current turn id 时，Magent �
 
 * UI 投影
 
-受支持的 frontend 是 agent-shell。 ~magent-agent-shell.el~ 创建由 ~magent-acp.el~ 实现的 in-process ACP client。ACP session/prompt request 把 registered slash command 分派给 ~magent-action.el~ ，普通 prompt 则直接提交 ~magent-runtime-api.el~ ；request 会保持 pending，直到对应 command invocation 或普通 runtime turn completed、failed 或 cancelled。Command-owned turn 和 workflow step 使用同一个 runtime API。Runtime 发出 Magent-native observer events； ~magent-acp.el~ 转换为 ACP ~session/update~ 消息。
+~agent-shell~ 和 ~agent-chat~ 使用 ~magent-acp-make-client~ 创建进程内 ACP 客户端。
+agent-shell 配置由 ~magent-agent-shell.el~ 提供，agent-chat 使用自己的配置。
+ACP 收到 ~session/prompt~ 请求后，将已注册的斜杠命令交给 ~magent-action.el~ ，
+普通提示词直接提交给 ~magent-runtime-api.el~ 。Action 中的模型请求也经过同一个运行时接口。
+请求保持待处理状态，直到对应的 Action 或普通轮次完成、失败或取消。
+~magent-acp.el~ 将运行时事件转换为 ACP ~session/update~ 消息。
 
 ~magent-runtime-queue.el~ 按提交顺序执行同一会话的请求，每个会话一次只运行一轮。
 不同会话可以并发，即使属于同一项目。取消一个 ACP 会话时，Magent 会中止该会话的当前轮次，
 移除其中的排队请求。其他会话继续处理各自的队列。
 
-agent-shell + ACP 路径是完整的会话式 UI projection 和 slash-command surface。显式
-~M-x~ wrapper 进入同一个 ~magent-action~ invocation lifecycle，不会形成另一套会话
-frontend；共享 runtime 行为保持 frontend-neutral。
+取消操作只影响 Magent 已收到的请求。用 ~M-x agent-chat-interrupt~ 中断时，
+还在 agent-chat 本地队列中等待发送的草稿会暂停发送，仍保留在前端。
+
+两个前端使用同一组斜杠命令。显式注册的 ~M-x~ 命令也复用同一套 Action 调用流程。
 
 * 保留的 Codex 差异
 
 Magent 刻意保留以下差异：
 
-- UI 是 Emacs-native；受支持的交互是 agent-shell + in-process ACP。
+- 两个会话前端都在 Emacs 中运行，通过进程内 ACP 连接 Magent。
 - Provider streaming 经 ~magent-sampling-gptel.el~ 规范化，但 transport 仍是 gptel。
 - Codex core 有 app-server mailbox、steering queue 和更丰富的 intra-turn input 语义；Magent 把 request serialization 放在 runtime queue，用 Codex-style tool continuation 处理工具结果：工具执行记录 model-visible output，然后 turn layer 继续 sampling，直到模型返回 assistant completion。Magent 仍不实现 Codex 的 app-server mailbox、steering queue、stop hooks 或 mid-turn auto-compaction。
 - Magent 用自己的 session JSON ~snapshot + journal~ ，不直接使用 Codex rollout files。

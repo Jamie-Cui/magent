@@ -772,9 +772,10 @@ Each handler runs inside the CLIENT's context buffer (via
     (maphash
      (lambda (client bindings)
        (maphash
-        (lambda (session-id scope)
-          (when-let* ((runtime-session
-                      (magent-runtime-session-from-id session-id scope)))
+        (lambda (session-id _binding)
+          (when-let* ((scope (magent-acp--client-session-scope client session-id))
+                      (runtime-session
+                       (magent-runtime-session-from-id session-id scope)))
             (condition-case err
                 (magent-acp--notify-available-commands client runtime-session)
               (error
@@ -783,9 +784,9 @@ Each handler runs inside the CLIENT's context buffer (via
         bindings))
      magent-acp--client-session-scopes)))
 
-(defun magent-acp--session-success (client runtime-session on-success)
-  "Call ON-SUCCESS with RUNTIME-SESSION response and command metadata."
-  (magent-acp--bind-client-session client runtime-session)
+(defun magent-acp--session-success (client runtime-session on-success cwd)
+  "Bind RUNTIME-SESSION to CWD before notifying CLIENT via ON-SUCCESS."
+  (magent-acp--bind-client-session client runtime-session cwd)
   (funcall on-success (magent-acp--session-response runtime-session))
   (magent-acp--notify-available-commands client runtime-session)
   (magent-acp--notify-session-info client runtime-session))
@@ -1007,12 +1008,14 @@ but omit the reason prefix from the ordinary tool-call UI."
       (let ((context-buffer (map-elt client :context-buffer)))
         (and (buffer-live-p context-buffer) context-buffer))))
 
+(cl-defstruct magent-acp--binding scope cwd)
+
 (defvar magent-acp--client-session-scopes
   (make-hash-table :test #'eq :weakness 'key)
-  "Frozen session-id to scope bindings for each in-process ACP client.")
+  "Frozen session bindings per client, keyed by session id.")
 
-(defun magent-acp--bind-client-session (client runtime-session)
-  "Bind CLIENT's RUNTIME-SESSION id to its exact creation/load scope."
+(defun magent-acp--bind-client-session (client runtime-session &optional cwd)
+  "Bind CLIENT's RUNTIME-SESSION id to its storage scope and tool CWD."
   (let* ((session-id (magent-runtime-session-id runtime-session))
          (scope (magent-runtime-session-scope runtime-session)))
     (unless scope
@@ -1022,13 +1025,23 @@ but omit the reason prefix from the ordinary tool-call UI."
                (let ((table (make-hash-table :test #'equal)))
                  (puthash client table magent-acp--client-session-scopes)
                  table))))
-      (puthash session-id scope bindings))
+      (puthash session-id
+               (make-magent-acp--binding
+                :scope scope :cwd (and cwd (file-name-as-directory (expand-file-name cwd))))
+               bindings))
     scope))
+
+(defun magent-acp--client-binding (client session-id)
+  "Return CLIENT's binding for SESSION-ID, including pre-reload scopes."
+  (when-let* ((bindings (gethash client magent-acp--client-session-scopes))
+              (binding (gethash session-id bindings)))
+    (if (magent-acp--binding-p binding) binding
+      (make-magent-acp--binding :scope binding))))
 
 (defun magent-acp--client-session-scope (client session-id)
   "Return CLIENT's frozen scope for SESSION-ID, or nil when unbound."
-  (when-let* ((bindings (gethash client magent-acp--client-session-scopes)))
-    (gethash session-id bindings)))
+  (when-let* ((binding (magent-acp--client-binding client session-id)))
+    (magent-acp--binding-scope binding)))
 
 (defun magent-acp--request-session-scope (client session-id)
   "Return CLIENT's bound scope for SESSION-ID."
@@ -1393,7 +1406,7 @@ projection agrees."
                   (scope (magent-session-scope-from-directory cwd))
                   (_ (magent-runtime-prepare-context scope))
                   (runtime-session (magent-runtime-session-new scope)))
-             (magent-acp--session-success client runtime-session on-success)))
+             (magent-acp--session-success client runtime-session on-success cwd)))
           ("session/list"
            (let ((cwd (or (map-elt params 'cwd) default-directory)))
              (funcall on-success (magent-acp--session-list-response cwd))))
@@ -1425,7 +1438,7 @@ projection agrees."
                        (when (equal method "session/load")
                          (magent-acp--replay-session client runtime-session))
                        (magent-acp--session-success
-                        client runtime-session on-success)))
+                        client runtime-session on-success cwd)))
                  ;; Preflight exact-session replacement before preparing scope.
                  (magent-runtime-session-ensure-registerable
                   scope candidate-session)
@@ -1437,7 +1450,7 @@ projection agrees."
                    (when (equal method "session/load")
                      (magent-acp--replay-session client runtime-session))
                    (magent-acp--session-success
-                    client runtime-session on-success))))))
+                    client runtime-session on-success cwd))))))
           ("session/fork"
            (let* ((source-id (map-elt params 'sessionId))
                   (_ (magent-session-validate-id source-id))
@@ -1450,7 +1463,7 @@ projection agrees."
              (magent-acp--session-success
               client
               (magent-runtime-session-fork source-runtime-session)
-              on-success)))
+              on-success cwd)))
           ("session/set_mode"
            (let ((session-id (map-elt params 'sessionId)))
              (funcall
@@ -1482,10 +1495,11 @@ projection agrees."
                (funcall on-success `((title . ,title))))))
           ("session/prompt"
            (let* ((session-id (map-elt params 'sessionId))
+                  (binding (or (magent-acp--client-binding client session-id)
+                               (error "ACP session %s is not bound to this client" session-id)))
                   (runtime-session
                    (magent-acp--runtime-session-by-id
-                    session-id
-                    (magent-acp--request-session-scope client session-id)))
+                    session-id (magent-acp--binding-scope binding)))
                   (input (magent-acp--materialize-images
                           (magent-acp--prompt-input (map-elt params 'prompt))
                           runtime-session))
@@ -1499,7 +1513,15 @@ projection agrees."
                         (not command)
                         (magent-acp--skill-command
                          instruction-text runtime-session)))
-                  (resources (plist-get input :resource-blocks)))
+                  (resources (plist-get input :resource-blocks))
+                  (context
+                   (append (plist-get input :context)
+                           (when-let* ((cwd (magent-acp--binding-cwd binding)))
+                             (list :working-directory cwd))
+                           (list :capabilities-enabled
+                                 (and runtime-session
+                                      (magent-runtime-session-capabilities-enabled-p
+                                       runtime-session))))))
              (unless runtime-session
                (error "Unknown session: %s" session-id))
              (cond
@@ -1508,11 +1530,7 @@ projection agrees."
                 (plist-get command :spec) runtime-session
                 :raw-input instruction-text
                 :argument (plist-get command :argument)
-                :request-context
-                (append (plist-get input :context)
-                        (list :capabilities-enabled
-                              (magent-runtime-session-capabilities-enabled-p
-                               runtime-session)))
+                :request-context context
                 :resource-blocks resources
                 :observer (magent-acp--observer client session-id)
                 :approval-provider
@@ -1527,12 +1545,7 @@ projection agrees."
                (let ((skill-name (plist-get skill-command :name)))
                  (magent-runtime-submit
                   runtime-session (plist-get input :display-text)
-                  :context
-                  (append
-                   (plist-get input :context)
-                   (list :capabilities-enabled
-                         (magent-runtime-session-capabilities-enabled-p
-                          runtime-session)))
+                  :context context
                   :skills
                   (magent-acp--skill-selection runtime-session skill-name)
                   :turn-metadata
@@ -1549,11 +1562,7 @@ projection agrees."
               (t
                (magent-runtime-submit
                 runtime-session (plist-get input :display-text)
-                :context
-                (append (plist-get input :context)
-                        (list :capabilities-enabled
-                              (magent-runtime-session-capabilities-enabled-p
-                               runtime-session)))
+                :context context
                 :turn-metadata
                 (list :content-blocks (plist-get input :content-blocks))
                 :observer (magent-acp--observer client session-id)
@@ -1616,6 +1625,54 @@ active message running forever)."
   (add-hook 'magent-action-registry-changed-hook
             #'magent-acp--refresh-available-commands))
 
+(defun magent-acp--workspace-blocker (client id)
+  "Return why CLIENT cannot move ID without loading or changing a session."
+  (if-let* ((scope (magent-acp--client-session-scope client id))
+            (runtime (magent-runtime-session-from-id id scope))
+            (session (magent-runtime-session-magent-session runtime)))
+      (magent-runtime-workspace-blocker session)
+    "Magent session is unavailable"))
+
+(defun magent-acp-change-workspace (client id directory success failure)
+  "Continue CLIENT's idle ID in DIRECTORY, reporting SUCCESS or FAILURE.
+Only an explicit move may cross project scopes.  Normal session/load,
+session/resume and session/fork still require an exact scope match."
+  (let ((result
+         (condition-case err
+             (let* ((origin (magent-acp--request-session-scope client id))
+                    (source (magent-runtime-session-from-id id origin))
+                    (session (and source (magent-runtime-session-magent-session source)))
+                    (buffer (map-elt client :context-buffer)))
+               (unless (and session (buffer-live-p buffer))
+                 (user-error "Magent session is unavailable"))
+               (unless (equal (file-remote-p
+                               (or (magent-acp--binding-cwd (magent-acp--client-binding client id))
+                                   (buffer-local-value 'default-directory buffer)))
+                              (file-remote-p directory))
+                 (user-error "Cannot move Magent between hosts"))
+               (unless (file-directory-p directory) (user-error "Not a workspace directory"))
+               (let ((scope (magent-acp--scope-for-cwd directory)))
+                 (when-let* ((reason (magent-runtime-workspace-blocker session)))
+                   (user-error "%s" reason))
+                 (if (magent-acp--scope-equal-p scope origin)
+                     (let ((old (magent-session-approval-overrides session)))
+                       (when old
+                         (magent-session-clear-approval-overrides session)
+                         (condition-case save-error
+                             (magent-session-save-for-session session scope t)
+                           (error
+                            (setf (magent-session-approval-overrides session) old)
+                            (signal (car save-error) (cdr save-error)))))
+                       (magent-runtime-session-clear-pending-skills source)
+                       source)
+                   (magent-runtime-session-fork source scope))))
+           (error (funcall failure (error-message-string err)) nil))))
+    (when result
+      (magent-acp--bind-client-session client result directory)
+      (funcall success)
+      (magent-acp--notify-available-commands client result)
+      (magent-acp--notify-session-info client result))))
+
 ;;;###autoload
 (defun magent-acp-make-client (&optional context-buffer)
   "Return an in-process ACP client for Magent.
@@ -1629,6 +1686,8 @@ CONTEXT-BUFFER is passed to `acp-make-client'."
           :notification-sender #'magent-acp--notification-sender
           :response-sender #'magent-acp--response-sender)))
     (push (cons magent-acp--local-control-plane-key t) client)
+    (push (cons :workspace-blocker #'magent-acp--workspace-blocker) client)
+    (push (cons :change-workspace #'magent-acp-change-workspace) client)
     client))
 
 (provide 'magent-acp)

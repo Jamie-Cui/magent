@@ -58,7 +58,7 @@
   (dolist (pattern '("\\`gptel-[0-9]"
                      "\\`magit-[0-9]"
                      "\\`magit-section-"
-                     "\\`acp-"
+                     "\\`acp-[0-9]"
                      "\\`shell-maker-"
                      "\\`agent-shell-[0-9]"
                      "\\`cond-let-"
@@ -1274,7 +1274,7 @@ return that path."
   "Fork a real agent-shell session through Magent's in-process ACP client."
   :tags '(:magent-live-smoke)
   (require 'magent)
-  (require 'agent-shell)
+  (skip-unless (require 'agent-shell nil t))
   (magent-live-test--with-isolated-runtime
     (let* ((agent-shell-prefer-viewport-interaction nil)
            (agent-shell-show-welcome-message nil)
@@ -1392,7 +1392,7 @@ return that path."
 (ert-deftest magent-live-test-plan-renders-through-native-acp ()
   "A plan tool update reaches the actual agent-shell plan view."
   :tags '(:magent-live-smoke)
-  (require 'agent-shell)
+  (skip-unless (require 'agent-shell nil t))
   (magent-live-test--with-isolated-runtime
     (let ((agent-shell-prefer-viewport-interaction nil)
           (agent-shell-show-welcome-message nil)

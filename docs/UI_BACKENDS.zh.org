@@ -3,36 +3,58 @@
 #+magent_alt_url: /UI_BACKENDS.html
 #+options: toc:nil num:nil
 
-Magent 只支持一个会话式前端： ~agent-shell~ 。它通过进程内 ACP adapter 连接
-Magent runtime。会话式文档和示例必须直接使用 agent-shell，或者使用 Magent 唯一的
-兼容命令 ~magent-start~。显式 registered command 也可以通过 ~magent-action~
-暴露受信任的 ~M-x~ wrapper；这些 wrapper 不构成另一套会话 frontend。
+Magent 支持 ~agent-shell~ 和 ~agent-chat~ 两个会话前端。两者都通过
+~magent-acp.el~ 提供的进程内 ACP 客户端连接 Magent，共用会话存储、模型设置、
+Action、技能和权限检查。各前端自行管理缓冲区、快捷键和内容展示。
 
 * 公共接口
 
-agent-shell integration 是完整的会话接口。Magent 不再维护并行的 workspace、compose
-buffer、command menu 或自定义 output-buffer frontend。新的会话行为放在 agent-shell
-或 ACP adapter，共享 runtime 行为放在 runtime API；显式 command registration 和
-invocation 则属于 ~magent-action.el~ 。
+Magent 依赖 ~acp~ ，两个前端都可选。要开始对话，先配置 gptel，安装
+~agent-shell~ 0.66.1 或更新版本，或安装支持 Magent 的 ~agent-chat~ ，
+然后打开项目中的文件。
+
+** agent-shell
+
+~M-x magent-start~ 在 agent-shell 中打开 Magent。未安装 agent-shell 时，
+该命令会提示安装方法。若要在 ~M-x agent-shell~ 中选择
+Magent，请在初始化文件中加载 Magent 后调用 ~(magent-agent-shell-ensure-config)~ 。
+默认可以新建会话或加载已保存的会话。按 ~RET~ 提交，按 ~C-c C-c~ 中断。
+从源码缓冲区发送选区或上下文，可用 ~M-x agent-shell-send-region~ 或
+~M-x agent-shell-send-dwim~ 。
+
+** agent-chat
+
+运行 ~M-x agent-chat~ ，出现后端选择提示时选择 Magent。该命令可能复用已有对话。
+如果当前对话使用其他后端，用 ~C-u M-x agent-chat-new~ 可以新建对话并重新选择
+Magent。agent-chat 使用自己的 ~agent-chat-agents~ 列表，直接调用
+~magent-acp-make-client~ ，无需在 agent-shell 的选择器中注册。
+
+在草稿窗口输入问题，用 ~M-x agent-chat-submit~ 提交。运行 ~M-x agent-chat-interrupt~
+可中断当前轮次，尚在前端队列中的草稿会暂停发送。用 ~M-x agent-chat-load-session~
+打开已保存的会话，用 ~M-x agent-chat-rename-session~ 修改标题。
+
+** 通用命令
+
+在任一前端提交 ~/skills~ 可以查看当前会话可用的技能。用 ~/$name 指令~ 为当前轮次
+选用技能，用 ~/name~ 调用已注册的 Action。部分 Action 也提供受信任的 ~M-x~ 命令。
 
 * 受支持的模块
 
-- ~magent-agent-shell.el~ 提供 Magent agent-shell 配置、兼容入口 ~magent-start~，以及
-  隔离的 context compatibility block；交互 buffer 和 prompt 行为仍由 agent-shell 负责。
-- ~magent-acp.el~ 实现进程内 ACP request、notification、response、permission 和
-  ~session/update~ adapter。
-- ~magent-action.el~ 负责 registered slash/interactive command discovery 和
-  invocation lifecycle； ~magent-action-session.el~ 提供 isolated durable
-  persistence，但不构成 frontend。
+- ~magent-agent-shell.el~ 提供 agent-shell 配置、启动命令 ~magent-start~
+  和上下文兼容处理。
+- 独立的 ~agent-chat~ 包提供自己的 Magent 客户端创建函数。
+- ~magent-acp.el~ 处理两个前端的 ACP 请求、通知、响应、权限确认和会话更新。
+- ~magent-action.el~ 负责发现和调用已注册的斜杠命令及交互命令。
+  ~magent-action-session.el~ 负责保存独立的 Action 会话。
 - ~magent-runtime-api.el~ 提供独立于前端的运行时和会话接口。会话作用域取项目根目录。
   对于项目之外的目录，TRAMP 使用规范化的远程目录，本机使用共享的 ~global~ 作用域。
 - ~magent-runtime-queue.el~ 负责会话内 FIFO、会话间并发和 session-scoped cancellation。
 
 * 受支持的流程
 
-1. 使用 ~M-x magent-start~ 启动 Magent；也可以先调用
-   ~magent-agent-shell-ensure-config~ 注册配置，再从 ~M-x agent-shell~ 中选择 Magent。
-2. agent-shell 调用 ~magent-acp.el~ 中的进程内 ACP client。
+1. 在任一前端选择 Magent。
+2. 前端通过 ~magent-acp-make-client~ 创建客户端，在新建或恢复的会话里发送
+   ~session/prompt~ 请求。
 3. ACP 将文本、资源和内联图片保存为结构化的用户输入。本地 ~file://~ 资源还会提供路径，
    用于查找适用的项目指令。
 4. ACP 按 runtime session 的精确 scope 解析 registered slash input，并通过
@@ -41,21 +63,24 @@ invocation 则属于 ~magent-action.el~ 。
    turn 而直接完成。
 5. 运行时在排队前创建带 ~:ui-visibility 'none~ 的 ~magent-request-context~ 。
    同一会话一次执行一轮，开始时将已冻结的上下文传给 ~magent-agent-run-turn~ 。
-6. agent loop 发出 Magent-native observer events； ~magent-acp.el~ 将其转换成发给
-   agent-shell 的 ACP ~session/update~ 消息。
+6. ~magent-acp.el~ 将 agent loop 发出的事件转换成 ACP ~session/update~ 消息，
+   发回提交请求的前端。
 7. ACP prompt request 会保持 pending，直到对应的普通 turn 或 command invocation
    completed、failed 或 cancelled。
 
 * 配置
 
-- ~magent-agent-shell-session-strategy~ 用于选择受支持前端的 new、latest 或 prompt
-  session 流程；无论使用 Magent 兼容入口还是从通用 agent-shell 选择器中选择 Magent，
-  该设置都会生效。默认值是 ~prompt~，会列出当前 scope 中的新 session 和已保存
-  session。
-- ACP 暴露一个原生 ~model~ session option，包含 gptel 已注册的所有 backend 和
-  model。显示名使用 ~provider:model~；opaque id 能区分不同 provider 下的同名
-  model。选择模型只会保存 session-local route，不会修改 gptel 的全局 backend 或
-  model 变量。~Auto~ 会清除该 route，并显示当前由 agent/default 解析出的模型。
+- ~magent-agent-shell-session-strategy~ 只对 ~M-x magent-start~ 和通过
+  ~M-x agent-shell~ 选择 Magent 的流程生效。默认值 ~prompt~ 让用户选择新建会话或
+  加载当前作用域内的会话。设为 ~new~ 总是新建，设为 ~latest~ 恢复最近的会话。
+  agent-chat 自行管理会话选择。
+- 在 agent-shell 中用 ~M-x agent-shell-set-session-model~ 选择模型，
+  用 ~M-x agent-shell-set-session-config-option~ 修改其他设置。
+- 在 agent-chat 中用 ~M-x agent-chat-set-model~ 选择模型，
+  用 ~M-x agent-chat-set-option~ 修改其他设置。
+- ACP 的 ~model~ 选项列出 gptel 注册的所有后端和模型，按 ~provider:model~ 显示。
+  选择只对当前会话生效，保留 gptel 的全局设置。选择 ~Auto~ 可以清除会话覆盖值，
+  恢复使用当前 agent 或 gptel 的默认模型。
 
 模型路由在提交时确定。主 agent 依次使用会话选择、agent 配置和 gptel 默认值。
 Magent 子任务优先使用自己的显式路由，否则继承父请求的路由。Codex 子任务通过
@@ -66,12 +91,16 @@ Codex 配置选择模型。切换会话模型从下一次提交起生效。
 ACP 支持 ~session/new~ 、 ~session/list~ 、 ~session/load~ 、 ~session/resume~ 、
 ~session/fork~ 和 ~session/set_title~ 。初始化时，会话能力列在
 ~agentCapabilities.sessionCapabilities~ 中。顶层 ~sessionCapabilities~ 提供相同的内容，
-供旧版前端读取。
+供旧版 agent-shell 读取。agent-chat 从前一个字段读取会话能力。
 
-在同一作用域中运行 ~M-x agent-shell-fork~ 可以创建有独立 ID 和历史记录的新会话。
+在同一作用域中运行 ~M-x agent-shell-fork~ 或 ~M-x agent-chat-fork~ 可以创建
+有独立 ID 和历史记录的新会话。
 源会话可以继续运行。分支只复制已经结束的轮次，正在运行和排队的请求留在源会话。
 分支继承已选 agent、模型路由、推理强度、思考模式和自动能力设置，并复制引用的工具输出
 文件和内联图片。分支的审批覆盖规则、子任务和一次性技能从空状态开始。
+
+agent-chat 创建分支时会启动新客户端，先请求 ~session/fork~ ，再加载分支并回放历史。
+即使源会话正在运行，加载分支也不会替换源客户端正在使用的会话。
 
 ~session/set_title~ 保存单行标题，随后发送 ~session_info_update~ 。
 重新列出或加载会话时会显示该标题。会话设置也保存在文件头中，加载时会恢复。
@@ -79,32 +108,28 @@ ACP 支持 ~session/new~ 、 ~session/list~ 、 ~session/load~ 、 ~session/resu
 
 * 开发边界
 
-Frontend-neutral 行为放在 ~magent-runtime-api.el~，ACP conversion 放在
-~magent-acp.el~，交互 frontend 行为留在 agent-shell。~magent-agent-shell.el~ 只保留
-Magent config 与显式分组的 context compatibility advice。不要在 core runtime 内
-引入第二套交互 frontend。
+共享运行逻辑放在 ~magent-runtime-api.el~ ，ACP 消息转换放在 ~magent-acp.el~ 。
+两个前端各自负责交互。 ~magent-agent-shell.el~ 只负责 agent-shell 配置、
+~magent-start~ 和上下文兼容处理。agent-chat 在自己的包中实现 Magent 集成。
 
-Skill discovery 同样保持 frontend-neutral。
-~magent-skills-list-descriptors~ 和 ~magent-skills-resolve-descriptor~ 会针对精确
-session scope 返回 metadata，但不暴露 prompt body 或 executable handler。因为
-agent-shell 只有一套 slash menu，ACP 会把 instruction skill 展平为 ~$name~，再把
-~/$name~ 作为普通 ~magent-runtime-submit :skills~ turn 分派。未来 frontend 可以把
-registered Action command projections 与 skill descriptors 展示为两个独立入口；
-它不应从 Action registry 反推 skills。
+~magent-skills-list-descriptors~ 和 ~magent-skills-resolve-descriptor~
+按会话作用域返回技能元数据，不暴露提示词正文或可执行代码。ACP 以 ~$name~ 发布技能，
+收到 ~/$name~ 时通过 ~magent-runtime-submit :skills~ 提交普通轮次。Action 注册表
+单独处理 ~/name~ 。
 
 * 当前限制
 
-- 受支持的 frontend 硬依赖 ~agent-shell~ 和 ~acp~ 。
-- Magent 目前仍需为通用 agent-shell picker 显式注册 config，并临时 advice 四个私有
-  context function，以处理 remote-safe 与空行 context。
-- runtime execution 在同一会话内按 FIFO 串行执行，不同会话（包括同一项目）可并发。完成和取消均指向精确 submission；忙碌或等待批准的会话不会阻塞其他会话。
-- cancellation 是 session-scoped：取消一个 ACP session 会取消该 session 的 active
-  和 queued submissions，但不会移除其他 session 的 queued work。
-- 受支持的 frontend 已支持 per-request instruction skill overrides、scope-aware
-  ~/$skill~ projection 和 Elisp-native Action command projections；目前不暴露
-  per-request agent overrides。
+- 要从 agent-shell 的选择器启动 Magent，需显式注册配置。只有请求 agent-shell
+  配置时，Magent 才会加载该前端并为四个私有函数添加 advice，以处理远程文件和空行。
+- 同一会话按顺序执行请求。不同会话可以并行，即使属于同一项目。
+  某个会话正在运行或等待审批时，其他会话仍可继续工作。
+- 取消一个 ACP 会话的请求时，Magent 会中止当前轮次并移除该会话中已提交的排队请求。
+  其他会话不受影响。
+- ACP 支持通过 ~/$skill~ 为单次请求选择技能，也支持调用已注册的 Action。
+  当前只能按会话选择 agent。
 - ACP session config 暴露 ~Automatic capabilities~ ；关闭后，该 session 后续 turn 不再
   自动解析 contextual capabilities，但显式选择的 instruction skills 仍然生效。
+- 不支持跨项目作用域创建分支。
 
 * 内联图片
 
@@ -121,6 +146,6 @@ Emacs 须能识别图片格式并确认其与 ~mimeType~ 一致。 ~magent-inlin
 
 Assistant message item 按顺序保留进度、工具和最终答复边界，reasoning 显示设置
 不影响可见的进度说明。Runtime 的 plan-update 事件携带 entries，由 magent-acp
-转换为原生 plan update；保存的 plan item 使用同一路径恢复，由 agent-shell
-负责显示。取消或失败的工具在恢复时显示失败；普通 turn 没有最终答复时，pending
-prompt 返回明确错误，不再隐藏地请求模型补写总结。
+转换为原生计划更新。回放时，已保存的计划通过同一路径发给前端，由各前端负责显示。
+取消或失败的工具在回放时标记为失败。普通轮次没有最终答复时，Magent 返回明确的错误，
+不会另行请求模型补写总结。

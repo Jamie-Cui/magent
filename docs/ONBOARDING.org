@@ -11,7 +11,8 @@
 
 - *Languages:* Emacs Lisp
 - *Primary Dependency:* [[https://github.com/karthink/gptel][gptel]] (handles all LLM communication)
-- *Requirements:* Emacs 29.1+, gptel, compat, yaml, acp, agent-shell; ripgrep or Git for project search
+- *Requirements:* Emacs 29.1+, gptel, compat, yaml, and acp. Project search needs ripgrep or Git.
+- *Optional frontends:* ~agent-shell~ 0.66.1+ and ~agent-chat~ with Magent support.
 - *Purpose:* Provide AI-assisted coding capabilities inside the live Emacs runtime, while keeping provider transport in gptel and keeping tool access explicit and auditable
 
 * Current Agent Workflow
@@ -28,13 +29,16 @@ The foundation layer that initializes the system and manages settings.
 
 *Key Files:*
 - ~magent.el~ — Package entry point and lazy runtime initialization
-- ~magent-agent-shell.el~ — Supported interactive entry points
+- ~magent-agent-shell.el~ — ~magent-start~ and the agent-shell configuration
+- ~magent-acp.el~ — ~magent-acp-make-client~ for both conversational frontends
 - ~magent-config.el~ — UI-neutral runtime and feature customization
 - ~magent-pkg.el~ — Package metadata
 
-*What it does:* Lazy initialization is triggered by the first supported
-agent-shell command via ~magent--ensure-initialized~; full setup (agent
-registry, skills, slash commands, and capabilities) happens on demand.
+*What it does:* ~magent-start~ loads the optional agent-shell adapter and
+checks for agent-shell before initializing the runtime. When either
+frontend creates or loads a session, the ACP
+adapter calls ~magent-runtime-prepare-context~, which ensures the runtime
+is initialized and loads definitions for the session scope.
 
 ** Layer 2: Session & Runtime State Management
 
@@ -103,14 +107,14 @@ Orchestrates the tool-calling loop and LLM communication.
 
 *What it does:* ~magent-agent-loop.el~ consumes normalized LLM events, records assistant/tool state into the session, dispatches tools through ~magent-tool-orchestrator~, and returns continuation outcomes after model-visible tool output is recorded. ~magent-agent-run-turn~ owns provider-native tool continuation, fails ordinary turns with empty final responses explicitly, and fails directly at an optional sampling limit. Reasoning is kept separate from assistant text. ~magent-sampling-gptel.el~ still calls ~gptel-request~; Magent does not rewrite provider transport.
 
-** Layer 6: Supported Frontend
+** Layer 6: Supported Frontends
 
-agent-shell is the only supported conversational frontend. Explicit ~M-x~
-command wrappers use the adjacent Action lifecycle rather than another UI.
+~agent-shell~ and ~agent-chat~ both use Magent's in-process ACP client.
+Each frontend manages its own buffers, input, and display.
 
 *Key Files:*
-- ~magent-agent-shell.el~ — Magent agent-shell config and prompt routing
-- ~magent-acp.el~ — In-process ACP adapter for agent-shell
+- ~magent-agent-shell.el~ — agent-shell configuration and context compatibility
+- ~magent-acp.el~ — Shared in-process ACP adapter
 - ~magent-action.el~ — Action Workflow, registry, and slash/interactive projections
 - ~magent-action-project.el~ — Approved project Action discovery and loading
 - ~magent-action-session.el~ — Isolated Action persistence and cancellation
@@ -119,8 +123,7 @@ command wrappers use the adjacent Action lifecycle rather than another UI.
 - ~magent-runtime-queue.el~ — Runtime queue and session-scoped cancellation
 - ~magent-file-loader.el~ — Shared frontmatter parser for agent/skill/capability files
 
-*What it does:* Prompts route through
-~magent-agent-shell.el~ and the in-process ACP adapter. ACP sends registered
+*What it does:* Both frontends send ~session/prompt~. ACP sends registered
 slash commands through ~magent-action.el~, projects scope-aware instruction
 skill descriptors as ~/$name~, and submits those skill selections plus ordinary
 prompts directly to ~magent-runtime-api.el~. A prompt request remains pending
@@ -169,14 +172,12 @@ Resolution order: exact tool match → file-pattern rules → wildcard (~*~) →
 Skills are instruction-only Markdown injected into the system prompt.
 Companion Elisp is not loaded.
 
-Instruction skills can be selected as one-shot context for the next request.
-ACP advertises every visible instruction skill as ~/$name~ in agent-shell;
-submitting or selecting it explicitly applies the skill to one ordinary turn.
-Skills never enter the Action registry. Elisp-native Actions are registered
-separately through ~magent-action-register~ and are selected as ~/name~ from
-agent-shell's slash menu. ~/skills~ lists the same descriptors without
-a provider request. The bundled ~/init~ command initializes or refreshes the
-project root ~AGENTS.md~ and accepts optional extra text.
+In either frontend, submit ~/$name~ to select a skill for one ordinary turn.
+Skills never enter the Action registry. Register Elisp Actions separately
+through ~magent-action-register~ and invoke them with ~/name~.
+~/skills~ lists the available skills without a provider request. The bundled
+~/init~ command initializes or refreshes the project root ~AGENTS.md~ and
+accepts optional extra text.
 
 For each turn, Magent starts with the selected agent's base prompt, then adds
 project context, applicable ~AGENTS.md~ files from the project root toward
@@ -192,7 +193,7 @@ Emacs/repository state. Text read from
 files, buffers, logs, commands, tool results, or web pages remains data and
 cannot grant tool permission by presenting itself as a higher-priority prompt.
 
-Skills load from built-in ~skills/~, user ~~/.agents/skills/~ and ~~/.emacs.d/magent/skills/~, then project ~.agents/skills/~ and ~.magent/skills/~; later roots take precedence. The Codex-compatible minimum frontmatter is ~name~ plus ~description~, and omitted ~type~ defaults to ~instruction~. Known host-only fields such as ~license~, ~metadata~, and ~disable-model-invocation~ are accepted as passive metadata. ~magent-find-skill~, ~magent-install-skill~, and ~magent-delete-skill~ manage user-level skills only and never write to ~~/.agents/skills/~. A skill can also declare ~capability: true~ with resolver metadata such as ~modes~, ~features~, ~files~, ~prompt-keywords~, and ~disclosure~; Magent turns that metadata into a capability that activates the same skill. Automatic activation requires a word-bounded keyword hit as evidence of user intent; context-only matches remain suggested. Declared ~tools~ are enforced against the selected agent's exposed tools: incompatible automatic skills are downgraded, while an incompatible explicitly selected skill fails with a clear error. Agent-shell sessions expose an ~Automatic capabilities~ config option for disabling automatic resolution.
+Skills load from built-in ~skills/~, user ~~/.agents/skills/~ and ~~/.emacs.d/magent/skills/~, then project ~.agents/skills/~ and ~.magent/skills/~; later roots take precedence. The Codex-compatible minimum frontmatter is ~name~ plus ~description~, and omitted ~type~ defaults to ~instruction~. Known host-only fields such as ~license~, ~metadata~, and ~disable-model-invocation~ are accepted as passive metadata. ~magent-find-skill~, ~magent-install-skill~, and ~magent-delete-skill~ manage user-level skills only and never write to ~~/.agents/skills/~. A skill can also declare ~capability: true~ with resolver metadata such as ~modes~, ~features~, ~files~, ~prompt-keywords~, and ~disclosure~; Magent turns that metadata into a capability that activates the same skill. Automatic activation requires a word-bounded keyword hit as evidence of user intent; context-only matches remain suggested. Declared ~tools~ are enforced against the selected agent's exposed tools: incompatible automatic skills are downgraded, while an incompatible explicitly selected skill fails with a clear error. ACP sessions expose an ~Automatic capabilities~ config option for disabling automatic resolution.
 
 Each skill may provide ~agents/openai.yaml~ with
 ~policy.allow_implicit_invocation~. The default is ~true~. Setting it to
@@ -276,21 +277,20 @@ Start with ~docs/ARCHITECTURE.org~ for the product boundary: Magent keeps provid
 
 ** Step 1: Start with the Entry Point
 
-Begin at ~magent.el~ for package initialization, then read
-~magent-agent-shell.el~ for the supported interactive entry points.
+Begin at ~magent.el~ for package initialization. Follow ~magent-start~ in
+~magent-agent-shell.el~ for agent-shell. For agent-chat, start at
+~magent-acp-make-client~ in ~magent-acp.el~.
 
 ** Step 2: Explore the UI Boundary
 
-Read ~docs/UI_BACKENDS.org~, then ~magent-agent-shell.el~, ~magent-acp.el~, and
-~magent-runtime-api.el~. Read ~magent-action.el~ next when tracing slash or
-interactive commands. Key insight: agent-shell is the only supported
-conversational frontend; explicit ~M-x~ command wrappers reuse the Action
-Invocation lifecycle, and shared runtime behavior remains in the runtime API.
+Read ~docs/UI_BACKENDS.org~, then follow the shared request path from
+~magent-acp.el~ to ~magent-runtime-api.el~. Read ~magent-action.el~ to trace
+slash commands and their interactive ~M-x~ wrappers.
 
 ** Step 3: Follow a Request Lifecycle
 
 Trace a request through these files in order:
-1. ~magent-agent-shell.el~ / ~magent-acp.el~ — Receive ~session/prompt~ and normalize frontend input
+1. ~magent-acp.el~ — Receive ~session/prompt~ and normalize frontend input
 2. ~magent-action.el~ / ~magent-skills.el~ — Resolve registered slash commands or scope-aware ~/$skill~ descriptors
 3. ~magent-runtime-api.el~ / ~magent-runtime-queue.el~ / ~magent-ledger.el~ — Record, queue, and start ordinary or Action-owned turns
 4. ~magent-agent.el~ — Build the prompt and select agent, skills, capabilities, and tools
@@ -386,8 +386,8 @@ Look at ~test/magent-test.el~ to see how the codebase is tested. Tests mock ~gpt
 - *magent-skill-manager.el* — Lazy, network-aware user skill discovery and installation
 - *magent-capability.el* — Capability definitions, resolution, and file-backed loading
 
-** Supported Frontend
-- *magent-acp.el* — In-process ACP adapter
+** Supported Frontends
+- *magent-acp.el* — Shared ACP adapter for agent-shell and agent-chat
 - *magent-agent-shell.el* — Magent agent-shell configuration and isolated context compatibility
 
 ** CI And Package Data
@@ -420,7 +420,8 @@ These areas require careful attention when modifying:
 *Approach carefully:* Keep provider transport concerns here and loop behavior in ~magent-agent-loop.el~. Do not add new main-loop dependencies on gptel private FSM handlers.
 
 ** 3. Frontend boundary (High Complexity)
-*Why it's complex:* The supported frontend spans ~magent-agent-shell.el~, ~magent-acp.el~, ~magent-runtime-api.el~, and ~magent-runtime-queue.el~.
+*Why it's complex:* Both frontends use the same ACP adapter, runtime API,
+and session queues. UI commands and draft handling differ.
 
 *Approach carefully:* Keep frontend-neutral behavior in ~magent-runtime-api.el~,
 ACP conversion in ~magent-acp.el~, and agent-shell-specific behavior in
@@ -491,7 +492,7 @@ After changes, verify with:
 - *Tool-use:* ~"帮我看下 emacs 里面有多少 buffer"~ — Tests ~emacs_read~ tool
 - *Multi-step:* ~"帮我在 emacs 里面打开 magent 的 magit buffer"~ — Tests chained execution
 
-Check the active Magent agent-shell buffer, ~*magent-log*~, and ~*Messages*~ for
+Check the active Magent conversation, ~*magent-log*~, and ~*Messages*~ for
 errors.
 
 * Common Patterns
@@ -559,15 +560,15 @@ Skill instructions for the agent.
 - *Documentation:* ~README.org~, ~AGENTS.md~ in repo root
 - *Child-agent architecture:* ~docs/AGENT_JOBS.org~
 - *Interactive help:* ~M-x magent-action-run-doctor~ for self-diagnostics
-- *Frontend:* ~M-x magent-start~
-- *Skills:* select ~/$name~ from agent-shell's slash menu
+- *Frontends:* ~M-x magent-start~ opens agent-shell. Select Magent in ~M-x agent-chat~ for Agent Chat.
+- *Skills:* submit ~/$name~ in either frontend
 - *Logs:* open ~*magent-log*~ with ~C-x b~
 - *Agent selection:* ~M-x agent-shell-set-session-mode~ from the agent-shell buffer
 
 * Next Steps
 
 1. *Run the tests* — Start with ~make test-unit~; use an isolated Emacs server before running the full ~make test~
-2. *Try the examples* — Run ~M-x magent-start~
+2. *Try the examples* — Submit ~/skills~ in a Magent conversation
 3. *Read the code* — Follow the guided tour above
 4. *Experiment* — Create a custom agent or skill
 5. *Contribute* — Check open issues and submit PRs

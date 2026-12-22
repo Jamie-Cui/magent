@@ -20,7 +20,7 @@ elpa-package-dir = $(shell found=; \
 
 GPTEL_DIR ?= $(call elpa-package-dir,gptel-[0-9]*)
 TRANSIENT_DIR ?= $(call elpa-package-dir,transient-*)
-ACP_DIR ?= $(call elpa-package-dir,acp-*)
+ACP_DIR ?= $(call elpa-package-dir,acp-[0-9]*)
 SHELL_MAKER_DIR ?= $(call elpa-package-dir,shell-maker-*)
 AGENT_SHELL_DIR ?= $(call elpa-package-dir,agent-shell-[0-9]*)
 COND_LET_DIR ?= $(call elpa-package-dir,cond-let-*)
@@ -34,13 +34,14 @@ LOADPATH = -L lisp \
 	$(if $(GPTEL_DIR),-L "$(GPTEL_DIR)") \
 	$(if $(TRANSIENT_DIR),-L "$(TRANSIENT_DIR)") \
 	$(if $(ACP_DIR),-L "$(ACP_DIR)") \
-	$(if $(SHELL_MAKER_DIR),-L "$(SHELL_MAKER_DIR)") \
-	$(if $(AGENT_SHELL_DIR),-L "$(AGENT_SHELL_DIR)") \
 	$(if $(COND_LET_DIR),-L "$(COND_LET_DIR)") \
 	$(if $(COMPAT_DIR),-L "$(COMPAT_DIR)") \
 	$(if $(YAML_DIR),-L "$(YAML_DIR)") \
 	$(if $(LLAMA_DIR),-L "$(LLAMA_DIR)") \
 	$(if $(WITH_EDITOR_DIR),-L "$(WITH_EDITOR_DIR)")
+
+FRONTEND_LOADPATH = $(if $(SHELL_MAKER_DIR),-L "$(SHELL_MAKER_DIR)") \
+	$(if $(AGENT_SHELL_DIR),-L "$(AGENT_SHELL_DIR)")
 
 PACKAGE_LINT_LOADPATH = $(if $(PACKAGE_LINT_DIR),-L "$(PACKAGE_LINT_DIR)")
 
@@ -121,6 +122,8 @@ test: test-unit test-live-smoke
 test-unit:
 	@echo "Running unit tests..."
 	@$(EMACS_BATCH) $(LOADPATH) \
+		-l test/magent-no-frontend-test.el -f ert-run-tests-batch-and-exit
+	@$(EMACS_BATCH) $(LOADPATH) $(FRONTEND_LOADPATH) \
 		-l ert \
 		-l test/check-elpa-deps-test.el \
 		-l test/magent-test.el \
@@ -162,7 +165,7 @@ test-live-smoke:
 
 coverage:
 	@echo "Running coverage..."
-	@$(EMACS_BATCH) $(LOADPATH) \
+	@$(EMACS_BATCH) $(LOADPATH) $(FRONTEND_LOADPATH) \
 		--eval "(setq magent-coverage-directory \"$(COVERAGE_DIR)\" magent-coverage-min $(COVERAGE_MIN))" \
 		-l test/coverage.el
 

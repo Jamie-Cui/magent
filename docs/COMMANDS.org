@@ -6,8 +6,8 @@
 
 Magent has one Action registry projected onto two user-facing command surfaces:
 
-- *Slash commands* invoke Elisp-native Actions in the current agent-shell
-  conversation. Most bundled prompt Actions declare one ordinary agent turn.
+- *Slash commands* invoke Elisp-native Actions from either ~agent-shell~
+  or ~agent-chat~. Most bundled prompt Actions declare one ordinary agent turn.
 - *Interactive commands* are ~M-x~ wrappers over Actions that opt into
   interactive exposure.
 
@@ -31,7 +31,8 @@ contribute request-local context through ~magent-context-provider-functions~.
 
 * Slash Commands
 
-Type a slash command as the prompt in the Magent agent-shell buffer:
+Enter a slash command as your prompt in a Magent conversation. Press ~RET~
+in agent-shell or run ~M-x agent-chat-submit~ in the agent-chat draft window.
 
 #+begin_example
 /review
@@ -77,13 +78,13 @@ An interrupted Action other than ~/continue~ requires a new invocation.
 
 Uses the hidden, tool-free compaction agent to produce a continuation summary.
 After it succeeds, future turns reuse that summary instead of the older model
-context. The visible transcript remains available in the current agent-shell
-buffer. A failed compaction leaves the previous context unchanged.
+context. Compaction preserves the visible conversation history.
+A failed compaction leaves the previous context unchanged.
 
 ** ~/authority~
 
-This is a chat-only Action: invoke ~/authority~ in agent-shell. It is not
-offered by ~M-x magent-action~.
+Submit ~/authority~ in either frontend. This Action is available only as a
+slash command and does not appear in ~M-x magent-action~.
 
 Returns the effective catalog view for the current session agent. Each row
 shows the permission key, final decision, whether the tool is exposed, the
@@ -143,8 +144,8 @@ skipped checks plus remaining risk.
 
 ** Alternate Invocation And Extension
 
-agent-shell advertises registered slash commands and runs the selected ~/name~
-input. The bundled one-turn prompt Actions are data entries in
+Magent advertises registered slash commands to both frontends through ACP.
+The bundled one-turn prompt Actions are data entries in
 ~magent-action-builtins.el~; third-party packages use the same public Action API:
 
 #+begin_src emacs-lisp
@@ -167,8 +168,7 @@ input. The bundled one-turn prompt Actions are data entries in
          "Review the staged changes in these files:\n%s"
          changed-files)
       :buffers
-      '(agent-shell-mode
-        (magit-status-mode :required-p nil)
+      '((magit-status-mode :required-p nil)
         ("^\\*Warnings\\*" :regexp t
          :required-p nil :project-only-p nil)
         (my-magent-review-buffer-p :predicate t :required-p nil))
@@ -331,7 +331,7 @@ execution slot, so different Invocations may overlap those external waits.
 Project-local Markdown never receives trusted Workflow execution authority.
 
 Every instruction skill visible in the exact runtime session scope is
-advertised through ACP as ~$name~, which agent-shell renders as ~/$name~.
+advertised through ACP as ~$name~. The prompt syntax is ~/$name~.
 Submitting ~/$name optional instruction~ preserves that text as the ordinary
 user turn and explicitly selects the skill for that turn. It does not create an
 Action Invocation. Tool-type skills are not projected. ~/skills~ lists the same
@@ -503,5 +503,5 @@ disabling this optional mode clears its tracked results.
   and should reuse its agent, context, and transcript.
 - Use Doctor when sanitized diagnosis needs its own durable session; choose
   slash or M-x according to the current UI.
-- Use ~magent-start~ to enter Magent, then agent-shell's native prompt and
-  context commands for free-form requests rather than a predefined workflow.
+- For a free-form request, open agent-shell with ~M-x magent-start~ or choose
+  Magent in ~M-x agent-chat~. Use your frontend's commands to attach context.

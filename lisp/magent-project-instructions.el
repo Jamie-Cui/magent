@@ -37,7 +37,8 @@
   (delete-dups
    (delq nil
          (append
-          (list (plist-get request-context :file-path))
+          (list (plist-get request-context :working-directory)
+                (plist-get request-context :file-path))
           (copy-sequence (plist-get request-context :resource-paths))))))
 
 (defun magent-project-instructions--directory-chain (root target)
@@ -95,8 +96,8 @@ limit, so the resulting system prompt remains serializable by gptel."
 
 (defun magent-project-instructions-discover (project-root request-context)
   "Return ordered project instruction entries for PROJECT-ROOT.
-REQUEST-CONTEXT may name `:file-path' and `:resource-paths'.  Each result is a
-plist with `:file', `:scope', and `:content'."
+REQUEST-CONTEXT may name `:working-directory', `:file-path' and
+`:resource-paths'.  Each result has `:file', `:scope', and `:content'."
   (when (and magent-project-instructions-max-bytes
              (> magent-project-instructions-max-bytes 0)
              (stringp project-root))
