@@ -19810,8 +19810,11 @@ CURL-EXIT simulates that exit code through gptel's real process sentinel."
 (ert-deftest magent-test-responses-ordered-turn-roundtrip-and-continuation ()
   "Native phases, reasoning and tool calls survive live and saved replay."
   (require 'gptel-openai-responses)
-  (let* ((gptel-backend (gptel-make-openai-responses "ordered" :key "test"))
-         (gptel-model 'gpt-5)
+  (let* ((gptel-backend
+          (gptel-make-openai-responses
+           "ordered" :key "test"
+           :models '((magent-ordered-responses-model :capabilities (tool-use reasoning)))))
+         (gptel-model 'magent-ordered-responses-model)
          (magent-include-reasoning 'ignore)
          (session (magent-session-create :id "ordered-native"))
          (context (magent-request-context-create :session session :scope 'global))
