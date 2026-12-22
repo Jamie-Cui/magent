@@ -117,11 +117,13 @@ Each entry is a cons cell of the form (FILE . JSONL-LINE).")
   "Record audit EVENT with PROPS in the configured destination."
   (when magent-audit
     (condition-case err
-        (let ((record (magent-audit--build-record event props)))
+        (let* ((now (time-convert nil 'integer))
+               (record (magent-audit--build-record event props now)))
           (when record
             (pcase magent-audit
               ('buffer
-               (magent-audit--record-live-buffer record))
+               (magent-audit--record-live-buffer
+                (cons (cons '_parsed_time now) record)))
               ((pred stringp)
                (magent-audit--enqueue-record
                 (magent-audit--file-path)
@@ -152,11 +154,17 @@ Signal an error unless `magent-audit' names a file."
   (expand-file-name magent-audit user-emacs-directory))
 
 (defun magent-audit--record-live-buffer (record)
-  "Retain RECORD in the live audit buffer and redraw it."
+  "Retain RECORD immediately and refresh the browser on its next redisplay."
   (with-current-buffer (magent-audit-get-buffer)
-    (let ((preserve-entry-id (magent-audit--entry-id-at-point)))
-      (push record magent-audit--live-records)
-      (magent-audit--refresh-current-buffer preserve-entry-id))))
+    (push record magent-audit--live-records)
+    ;; A single tool can emit several audit events before Emacs redisplays.
+    ;; Hidden browsers need no sorting, filtering or text properties yet.
+    (add-hook 'pre-redisplay-functions #'magent-audit--redisplay nil t)
+    (force-window-update (current-buffer))))
+
+(defun magent-audit--redisplay (_window)
+  "Refresh the live audit browser before displaying it in WINDOW."
+  (magent-audit--refresh-current-buffer (magent-audit--entry-id-at-point)))
 
 (defun magent-audit--enqueue-record (file line)
   "Queue audit LINE for FILE and schedule an idle flush."
@@ -256,6 +264,7 @@ refresh.  The first two arguments follow `revert-buffer'."
 (defun magent-audit--refresh-current-buffer (&optional preserve-entry-id)
   "Reload and redraw the current audit buffer.
 PRESERVE-ENTRY-ID is the record id to keep point on after refresh."
+  (remove-hook 'pre-redisplay-functions #'magent-audit--redisplay t)
   (pcase-let* ((`(,records . ,errors) (magent-audit--load-records))
                (filtered (magent-audit--apply-filters
                           records magent-audit--filters))
@@ -321,8 +330,8 @@ PRESERVE-ENTRY-ID is the record id to keep point on after refresh."
       (push entry-id magent-audit--expanded-ids))
     (magent-audit-refresh nil nil entry-id)))
 
-(defun magent-audit--build-record (event props)
-  "Build one audit record for EVENT from PROPS."
+(defun magent-audit--build-record (event props &optional time)
+  "Build one audit record for EVENT from PROPS at TIME or the current time."
   (let* ((audit-context
           (magent-audit--valid-context-snapshot
            (plist-get props :audit-context)))
@@ -337,7 +346,7 @@ PRESERVE-ENTRY-ID is the record id to keep point on after refresh."
          (project-root (plist-get audit-context :project-root))
          (tool-name (plist-get props :tool-name))
          (args (plist-get props :args)))
-    `((timestamp . ,(format-time-string "%Y-%m-%dT%H:%M:%S%z"))
+    `((timestamp . ,(format-time-string "%Y-%m-%dT%H:%M:%S%z" time))
       (event . ,(magent-audit--safe-identifier event))
       (attribution_source . ,(if audit-context "request-snapshot" "missing"))
       (agent . ,(magent-audit--safe-identifier
@@ -749,7 +758,8 @@ False and malformed values are omitted by `magent-audit--compact-alist'."
       (let ((parsed (condition-case nil
                         (date-to-time (or (alist-get 'timestamp record) ""))
                       (error (seconds-to-time 0)))))
-        (setf (alist-get '_parsed_time record) parsed)
+        ;; Prepending with `setf' would only rebind the local RECORD.
+        (nconc record (list (cons '_parsed_time parsed)))
         parsed)))
 
 (defun magent-audit--record-in-window-p (record cutoff)

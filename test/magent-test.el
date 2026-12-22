@@ -273,16 +273,16 @@ The ledger snapshot and event log live in sibling files."
 (ert-deftest magent-test-source-manifest-covers-production-elisp ()
   "Test every production Elisp module appears once in the source manifest."
   (let* ((manifest (magent-test-source-files magent-test--root-directory))
+         ;; A misspelled module prefix must not evade both this check and
+         ;; the MELPA recipe's magent*.el glob.
          (actual
-          (cons
-           "lisp/magent.el"
-           (mapcar
-            (lambda (file) (concat "lisp/" file))
-            (delete
-             "magent-autoloads.el"
-             (directory-files
-              (expand-file-name "lisp" magent-test--root-directory)
-              nil "\\`magent-.*\\.el\\'")))))
+          (mapcar
+           (lambda (file) (concat "lisp/" file))
+           (delete
+            "magent-autoloads.el"
+            (directory-files
+             (expand-file-name "lisp" magent-test--root-directory)
+             nil "\\`[^.].*\\.el\\'"))))
          (sorted-manifest (sort (copy-sequence manifest) #'string<)))
     (should (= (length manifest)
                (length (delete-dups (copy-sequence manifest)))))
@@ -5007,6 +5007,33 @@ The ledger snapshot and event log live in sibling files."
     (should-error
      (magent-action--make-agent-step "Step" "step" :max-tokens 0))))
 
+(ert-deftest magent-test-action-agent-step-carries-origin-buffer-name ()
+  "An Agent Step names the invocation origin buffer in its context."
+  (require 'magent-action)
+  (let* ((runtime-session (magent-runtime-session-create :id "session-1"))
+         (origin (generate-new-buffer " *magent-action-origin*"))
+         (invocation
+          (magent-action-invocation-create
+           :id "invocation-1"
+           :spec (magent-action-spec-create :name "workflow")
+           :runtime-session runtime-session
+           :origin-buffer origin))
+         submitted-args)
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'magent-runtime-submit)
+                     (lambda (_session _prompt &rest args)
+                       (setq submitted-args args)
+                       "submission-1")))
+            (magent-action--start-agent-step
+             invocation
+             (magent-action--make-agent-step "Step" "step")
+             #'ignore))
+          (should (equal (plist-get (plist-get submitted-args :context)
+                                    :buffer-name)
+                         (buffer-name origin))))
+      (kill-buffer origin))))
+
 (ert-deftest magent-test-action-workflow-fails-closed-after-callback-error ()
   "Test Workflow code that fails after a callback cannot strand invocation."
   (require 'magent-action)
@@ -5929,7 +5956,7 @@ The ledger snapshot and event log live in sibling files."
   "The exported rules retain precedence, metadata, and grouped selection."
   (load (expand-file-name "scripts/migrate-capabilities.el"
                           magent-test--root-directory) nil t)
-  (let* ((root (make-temp-file "magent-activation-migration-" t))
+  (let* ((root (file-truename (make-temp-file "magent-activation-migration-" t)))
          (project (expand-file-name "project" root))
          (user-skills (expand-file-name "user/skills" root))
          (project-skills (expand-file-name ".magent/skills" project))
@@ -6792,7 +6819,8 @@ The ledger snapshot and event log live in sibling files."
                           :scope "/tmp/project-parent"
                           :session parent-session
                           :approval-session parent-session
-                          :origin-buffer-name "*origin*"
+                          :origin-buffer-name "*old-origin-name*"
+                          :origin-buffer (current-buffer)
                           :origin-context 'origin
                           :agent-depth 0
                           :project-root "/tmp/project-parent"
@@ -6912,6 +6940,8 @@ The ledger snapshot and event log live in sibling files."
       (should (null (plist-get captured :ui-callback)))
       (should (null (plist-get captured :request-live-p)))
       (should (magent-request-context-p child-state))
+      (should (eq (magent-request-context-origin-buffer child-state)
+                  (magent-request-context-origin-buffer parent-context)))
       (should (eq (magent-request-context-ui-visibility child-state) 'summary-only))
       (should (equal (magent-request-context-parent-request-id child-state) "req-parent"))
       (should (equal (magent-request-context-scope child-state) "/tmp/project-parent"))
@@ -8484,6 +8514,39 @@ The ledger snapshot and event log live in sibling files."
     (should (equal signaled '(fake-thread quit nil)))
     (should (equal callback-result "Error: Evaluation timed out"))))
 
+(ert-deftest magent-test-emacs-eval-live-keeps-origin-until-worker-runs ()
+  "A rename preserves the target and a killed target prevents evaluation."
+  (require 'magent-tools)
+  (let* ((origin (generate-new-buffer " *magent-eval-origin*"))
+         (name (buffer-name origin))
+         (magent-tools--request-context
+          (magent-request-context-create :origin-buffer-name name))
+         replacement worker result)
+    (unwind-protect
+        (cl-letf (((symbol-function 'make-thread)
+                   (lambda (fn &optional _name) (setq worker fn)))
+                  ((symbol-function 'run-at-time)
+                   (lambda (delay _repeat fn &rest args)
+                     (when (zerop delay) (apply fn args))
+                     nil)))
+          (with-current-buffer origin (rename-buffer " *magent-eval-renamed*" t))
+          (setq replacement (generate-new-buffer name))
+          (magent-tools--emacs-eval-live
+           (lambda (value) (setq result value)) "(buffer-name)")
+          (funcall worker)
+          (should (equal (magent-test-tool-output result)
+                         (prin1-to-string (buffer-name origin))))
+          (setq result nil)
+          (magent-tools--emacs-eval-live
+           (lambda (value) (setq result value)) "(buffer-name)")
+          (kill-buffer origin)
+          (funcall worker)
+          (should-not (magent-tool-result-success-p result))
+          (should (string-match-p "origin buffer is unavailable"
+                                  (magent-test-tool-output result))))
+      (when (buffer-live-p origin) (kill-buffer origin))
+      (when (buffer-live-p replacement) (kill-buffer replacement)))))
+
 (ert-deftest magent-test-emacs-eval-live-worker-suppresses-debugger-settings ()
   "Test worker errors are tool results even when caller debugging is enabled."
   (require 'magent-tools)
@@ -8544,6 +8607,134 @@ The ledger snapshot and event log live in sibling files."
       (accept-process-output nil 0.05))
     (should done)
     result))
+
+(ert-deftest magent-test-emacs-eval-futur-rejects-unsafe-dispatch ()
+  "A remote workspace or missing backend must not start a local child."
+  (let ((magent-emacs-eval-backend 'futur-hypershell)
+        (magent-tools--request-context
+         (magent-request-context-create :project-root "/ssh:test.invalid:/work/"))
+        launched)
+    (cl-letf (((symbol-function 'magent-tools--emacs-eval-child)
+               (lambda (&rest _) (setq launched t)))
+              ((symbol-function 'futur-elisp-sandbox-funcall)
+               (lambda (&rest _) (setq launched t))))
+      (dolist (backend '(futur-hypershell unsupported))
+        (let ((magent-emacs-eval-backend backend) result)
+          (magent-tools--emacs-eval (lambda (r) (setq result r)) "42")
+          (should (eq 'failed (magent-tool-result-status result)))))
+      (should-not launched))))
+
+(ert-deftest magent-test-emacs-eval-futur-protects-home ()
+  "Never bind the user's home, an alias or a parent as the workspace."
+  (let* ((root (make-temp-file "magent-home-" t))
+         (home (expand-file-name "home" root))
+         (alias (expand-file-name "alias" root))
+         (process-environment (copy-sequence process-environment)))
+    (unwind-protect
+        (progn
+          (make-directory home)
+          (setenv "HOME" home)
+          (make-symbolic-link home alias)
+          (dolist (directory (list home root alias))
+            (let ((err (should-error
+                        (magent-tools--emacs-eval-start-future "42" directory 1))))
+              (should (string-match-p "home directory" (error-message-string err))))))
+      (delete-directory root t))))
+
+(ert-deftest magent-test-emacs-eval-live-keeps-separate-approval ()
+  "A sandbox configuration or session grant never authorizes live eval."
+  (let ((magent-emacs-eval-backend 'futur-hypershell))
+    (dolist (name '("emacs_eval" "emacs_eval_live"))
+      (let ((policy (magent-tools-approval-policy name)))
+        (should (eq (magent-tools-permission-key name) (intern name)))
+        (should (eq policy 'once-only))
+        (dolist (magent-bypass-permission '(nil t))
+          (should (eq 'ask (plist-get (magent-permission-effective-decision
+                                      'allow policy 'allow)
+                                     :decision))))))))
+
+(ert-deftest magent-test-emacs-eval-futur-cancel ()
+  "Request cancellation aborts exactly once and suppresses late callbacks."
+  (let ((magent-emacs-eval-backend 'futur-hypershell)
+        (magent-tools--request-context
+         (magent-request-context-create :project-root temporary-file-directory))
+        cleanup success failure aborted results)
+    (let ((magent-tools--register-cancel (lambda (fn) (setq cleanup fn))))
+      (cl-letf (((symbol-function 'magent-tools--emacs-eval-start-future)
+                 (lambda (source directory timeout)
+                   (should (equal source "42"))
+                   (should (equal directory temporary-file-directory))
+                   (should (= timeout 3))
+                   'job))
+                ((symbol-function 'futur-bind)
+                 (lambda (_job ok fail) (setq success ok failure fail)))
+                ((symbol-function 'futur-abort)
+                 (lambda (job _reason) (push job aborted))))
+        (magent-tools--emacs-eval (lambda (r) (push r results)) "42" 3)
+        (funcall success "42")
+        (funcall cleanup)
+        (funcall cleanup)
+        (funcall failure '(futur-aborted "late"))
+        (accept-process-output nil 0.05)
+        (should (equal aborted '(job)))
+        (should-not results)))))
+
+(ert-deftest magent-test-emacs-eval-futur-tool-results ()
+  "Only a single printed result is accepted.  Keep diagnostics private."
+  (let ((magent-emacs-eval-backend 'futur-hypershell)
+        (magent-tools--request-context
+         (magent-request-context-create :project-root temporary-file-directory)))
+    (dolist (reply '("(a . b)" 42 (error "denied" (:stderr "private"))))
+      (cl-letf (((symbol-function 'magent-tools--emacs-eval-start-future)
+                 (lambda (&rest _) 'job))
+                ((symbol-function 'futur-bind)
+                 (lambda (_job ok fail)
+                   (if (consp reply) (funcall fail reply) (funcall ok reply)))))
+        (let ((result (magent-test--await-tool-callback
+                       (lambda (cb) (magent-tools--emacs-eval cb "42")))))
+          (should (equal (plist-get (magent-tool-result-metadata result) :backend)
+                         "futur-hypershell"))
+          (if (stringp reply)
+              (should (equal (magent-test-tool-output result) reply))
+            (should-not (magent-tool-result-success-p result))
+            (should-not (string-match-p "private" (magent-test-tool-output result)))))))))
+
+(defvar magent-test-futur-hypershell-workspace nil
+  "Disposable read-only workspace for explicitly configured integration tests.")
+
+(ert-deftest magent-test-emacs-eval-futur-hypershell-integration ()
+  "Exercise the public tool with a real, explicitly configured runtime."
+  (skip-unless magent-test-futur-hypershell-workspace)
+  (require 'futur-hypershell)
+  (let ((magent-emacs-eval-backend 'futur-hypershell)
+        (magent-tools--request-context
+         (magent-request-context-create
+          :project-root magent-test-futur-hypershell-workspace))
+        (futur-hypershell-session "must-not-share")
+        (was-enabled futur-hypershell-mode))
+    (cl-labels ((call (source &optional timeout)
+                  (magent-test--await-tool-callback
+                   (lambda (cb) (magent-tools--emacs-eval cb source timeout)))))
+      (unwind-protect
+          (progn
+            (futur-hypershell-mode 1)
+            (let ((magent-emacs-eval-hypershell-policy-file "relative.toml"))
+              (should-not (magent-tool-result-success-p (call "42"))))
+            (should (equal (magent-test-tool-output
+                            (call "(progn (setq magent-probe 42) '(a . b))"))
+                           "(a . b)"))
+            (should (equal (magent-test-tool-output
+                            (call "(list (boundp 'magent-probe) (file-writable-p default-directory))"))
+                           "(nil nil)"))
+            (should-not (magent-tool-result-success-p (call "1 2")))
+            (let ((crash (call "(kill-emacs 17)")))
+              (should-not (magent-tool-result-success-p crash))
+              (should (= 17 (magent-tool-result-exit-code crash))))
+            (should (plist-get (magent-tool-result-metadata
+                                (call "(sleep-for 4)" 0.3)) :timeout))
+            (futur-hypershell-mode -1)
+            (should-not (magent-tool-result-success-p (call "(+ 40 2)"))))
+        (futur-hypershell-mode (if was-enabled 1 -1))))))
 
 (ert-deftest magent-test-emacs-eval-runs-in-fresh-child-process ()
   "Child eval returns values and does not retain globals between calls."
@@ -8687,7 +8878,12 @@ The ledger snapshot and event log live in sibling files."
                                :decision-source 'file-rule-deny)
           (magent-audit--flush-pending)
           (should (file-exists-p magent-audit))
-          (should (= (length (magent-test--read-audit-records directory)) 2)))
+          (let ((records (magent-test--read-audit-records directory)))
+            (should (= (length records) 2))
+            (dolist (record records)
+              (should-not (assq '_parsed_time record))
+              (let ((time (magent-audit--record-time record)))
+                (should (equal (alist-get '_parsed_time record) time))))))
       (delete-directory directory t))))
 
 (ert-deftest magent-test-audit-relative-file-is-user-emacs-relative ()
@@ -8759,11 +8955,54 @@ The ledger snapshot and event log live in sibling files."
           (should-not (directory-files directory nil "\\.jsonl$"))
           (with-current-buffer buffer
             (should (= (length magent-audit--live-records) 1))
+            (magent-audit-refresh)
             (should (= (length magent-audit--visible-records) 1))
             (should (string-match-p "permission-decision" (buffer-string)))))
       (when (buffer-live-p buffer)
         (kill-buffer buffer))
       (delete-directory directory t))))
+
+(ert-deftest magent-test-audit-live-buffer-coalesces-tool-events-until-display ()
+  "Hidden audit records accumulate without rebuilding the browser."
+  (let* ((magent-audit 'buffer)
+         (magent-audit-buffer-name (generate-new-buffer-name " *magent-audit-test*"))
+         (magent-audit-max-records 2)
+         (buffer (magent-audit-get-buffer))
+         (render (symbol-function 'magent-audit--render))
+         (renders 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'magent-audit--render)
+                   (lambda (&rest args)
+                     (cl-incf renders)
+                     (apply render args))))
+          (dolist (event '(permission-decision tool-call-start tool-call-end))
+            (magent-audit-record event :tool-name "bash" :call-id "call-1"))
+          (should (zerop renders))
+          (with-current-buffer buffer
+            (should (= 3 (length magent-audit--live-records)))
+            (dolist (record magent-audit--live-records)
+              (should (time-equal-p (alist-get '_parsed_time record)
+                                    (date-to-time (alist-get 'timestamp record))))))
+          (save-window-excursion
+            (switch-to-buffer buffer)
+            (dotimes (_ 2)
+              (run-hook-with-args 'pre-redisplay-functions (selected-window)))
+            (should (= 1 renders))
+            (should (= 1 magent-audit--truncated-count))
+            (should (equal (mapcar (lambda (record) (alist-get 'event record))
+                                   magent-audit--visible-records)
+                           '("tool-call-end" "tool-call-start")))
+            (let ((id (magent-audit--entry-id-at-point)))
+              (should id)
+              (magent-audit-record 'permission-decision :tool-name "grep")
+              (run-hook-with-args 'pre-redisplay-functions (selected-window))
+              (should (= 2 renders))
+              (should (equal (magent-audit--entry-id-at-point) id)))
+            (magent-audit-record 'tool-call-start :tool-name "bash")
+            (magent-audit-refresh)
+            (run-hook-with-args 'pre-redisplay-functions (selected-window))
+            (should (= 3 renders))))
+      (kill-buffer buffer))))
 
 (ert-deftest magent-test-audit-tool-events-redact-write-payloads ()
   "Test persisted tool audit records redact write and edit bodies."
@@ -13201,6 +13440,110 @@ Without this, every relative tool path resolved against the local Emacs
                  2)))
     (should (equal (map-elt response 'stopReason) "end_turn"))))
 
+(ert-deftest magent-test-acp-session-prompt-records-origin-buffer-name ()
+  "ACP submissions name the client context buffer as the request origin."
+  (require 'magent-acp)
+  (let* ((origin (generate-new-buffer " *magent-acp-origin*"))
+         (origin-name (buffer-name origin))
+         (runtime-session (magent-runtime-session-create
+                           :id "session-1" :scope 'global))
+         (client (magent-test--acp-client-for-runtime
+                  runtime-session nil origin))
+         submitted response failure)
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'magent-acp--runtime-session-by-id)
+                     (lambda (_session-id _scope) runtime-session))
+                    ((symbol-function 'magent-runtime-submit)
+                     (lambda (session prompt &rest args)
+                       (setq submitted (list session prompt args))
+                       (funcall (plist-get args :on-complete)
+                                'completed
+                                (magent-execution-result-completed "ok"))
+                       "submission-1")))
+            (magent-acp--handle-request
+             client
+             '((:method . "session/prompt")
+               (:params . ((sessionId . "session-1")
+                           (prompt . [((type . "text") (text . "Hello"))]))))
+             (lambda (value) (setq response value))
+             (lambda (err) (setq failure err)))))
+      (kill-buffer origin))
+    (should-not failure)
+    (should (equal (plist-get (plist-get (nth 2 submitted) :context)
+                              :buffer-name)
+                   origin-name))))
+
+(ert-deftest magent-test-acp-session-prompt-omits-dead-origin-buffer ()
+  "A dead context buffer leaves the submission without an origin buffer."
+  (require 'magent-acp)
+  (let* ((dead (generate-new-buffer " *magent-acp-dead-origin*"))
+         (runtime-session (magent-runtime-session-create
+                           :id "session-1" :scope 'global))
+         (client (magent-test--acp-client-for-runtime
+                  runtime-session nil dead))
+         submitted response failure)
+    (kill-buffer dead)
+    (cl-letf (((symbol-function 'magent-acp--runtime-session-by-id)
+               (lambda (_session-id _scope) runtime-session))
+              ((symbol-function 'magent-runtime-submit)
+               (lambda (session prompt &rest args)
+                 (setq submitted (list session prompt args))
+                 (funcall (plist-get args :on-complete)
+                          'completed
+                          (magent-execution-result-completed "ok"))
+                 "submission-1")))
+      (magent-acp--handle-request
+       client
+       '((:method . "session/prompt")
+         (:params . ((sessionId . "session-1")
+                     (prompt . [((type . "text") (text . "Hello"))]))))
+       (lambda (value) (setq response value))
+       (lambda (err) (setq failure err))))
+    (should-not failure)
+    (should-not (plist-member (plist-get (nth 2 submitted) :context)
+                              :buffer-name))))
+
+(ert-deftest magent-test-acp-deferred-prompt-uses-explicit-buffer ()
+  "Both ordinary and slash submissions honor the request's explicit buffer."
+  (require 'magent-acp)
+  (let* ((magent-action--registry nil)
+         (magent-action--active-invocations (make-hash-table :test #'eq))
+         (magent-session-directory (make-temp-file "magent-acp-origin-" t))
+         (runtime (magent-runtime-session-create
+                   :id "session-1" :scope 'global
+                   :magent-session (magent-session-create)))
+         (client (magent-test--acp-client-for-runtime runtime nil (current-buffer)))
+         (origin (generate-new-buffer " *magent-request-origin*")))
+    (unwind-protect
+        (progn
+          (magent-test--register-builtin-commands-only)
+          (dolist (prompt '("Hello" "/explain"))
+            (let (dispatch submitted failure)
+              (cl-letf (((symbol-function 'run-at-time)
+                         (lambda (_delay _repeat fn) (setq dispatch fn))))
+                (magent-acp--request-sender
+                 :client client :buffer origin
+                 :request `((:method . "session/prompt")
+                            (:params . ((sessionId . "session-1")
+                                        (prompt . [((type . "text")
+                                                    (text . ,prompt))]))))
+                 :on-success #'ignore :on-failure (lambda (err) (setq failure err))))
+              (cl-letf (((symbol-function 'magent-acp--runtime-session-by-id)
+                         (lambda (&rest _) runtime))
+                        ((symbol-function 'magent-runtime-submit)
+                         (lambda (_session _prompt &rest args)
+                           (setq submitted (plist-get args :context))
+                           (funcall (plist-get args :on-complete)
+                                    'completed (magent-execution-result-completed "ok"))
+                           "submission-1")))
+                (with-temp-buffer (funcall dispatch)))
+              (should-not failure)
+              (should (equal (plist-get submitted :buffer-name)
+                             (buffer-name origin))))))
+      (kill-buffer origin)
+      (delete-directory magent-session-directory t))))
+
 (ert-deftest magent-test-acp-session-prompt-selects-skill-as-normal-turn ()
   "ACP `/$skill' keeps raw input while explicitly selecting the skill."
   (require 'magent-acp)
@@ -13341,6 +13684,9 @@ Without this, every relative tool path resolved against the local Emacs
            (metadata (plist-get args :turn-metadata))
            (blocks (plist-get metadata :content-blocks))
            (resource (map-elt (aref blocks 1) 'resource)))
+      ;; No client or request buffer was supplied.  The buffer dispatching
+      ;; the slash command must not become an implicit live tool target.
+      (should-not (plist-member context :buffer-name))
       (should (equal (plist-get context :file-path) "/tmp/example.txt"))
       (should (equal (plist-get context :resource-paths)
                      '("/tmp/example.txt")))
@@ -14839,6 +15185,58 @@ Without this, every relative tool path resolved against the local Emacs
                  "review")))
       (should (eq (magent-session-agent session) selected-agent)))))
 
+(ert-deftest magent-test-runtime-submit-records-origin-buffer-name ()
+  "Submission context buffer becomes the frozen request origin buffer."
+  (require 'magent-runtime-api)
+  (require 'magent-tools)
+  (let* ((magent-runtime-queue--active nil)
+         (magent-runtime-queue--pending nil)
+         (magent-runtime-queue--arbiter-active nil)
+         (magent-runtime-queue--arbiter-pending nil)
+         (magent-runtime-queue--arbiter-ticket-adapters
+          (make-hash-table :test #'eq))
+         (selected-agent (magent-agent-info-create :name "build"))
+         (session
+          (magent-session-create :id "session-1" :agent selected-agent))
+         (runtime-session
+          (magent-runtime-session-create
+           :id "session-1" :scope 'global :magent-session session))
+         (blocker (magent-runtime-submission-create
+                   :id "blocker" :runtime-session runtime-session))
+         (origin (generate-new-buffer " *magent-origin*"))
+         (name (buffer-name origin))
+         replacement)
+    (unwind-protect
+        (progn
+          (magent-runtime-queue-submit blocker #'ignore)
+          (magent-runtime-submit
+           runtime-session "origin"
+           :agent selected-agent
+           :tools nil
+           :context (list :buffer-name name))
+          (with-current-buffer origin
+            (rename-buffer " *magent-renamed*" t))
+          (setq replacement (generate-new-buffer name))
+          (let* ((submission (car magent-runtime-queue--pending))
+                 (request-context
+                  (magent-runtime-submission-request-context submission)))
+            (should (equal (magent-request-context-origin-buffer-name
+                            request-context)
+                           name))
+            (should (eq (magent-request-context-origin-buffer request-context)
+                        origin))
+            (let ((magent-tools--request-context request-context))
+              (should (eq (magent-tools--emacs-read-buffer name) replacement))
+              (should (equal
+                       (plist-get (magent-tools--emacs-read-value
+                                   "current_context" nil)
+                                  :buffer)
+                       (buffer-name origin)))
+              (kill-buffer origin)
+              (should-error (magent-tools--emacs-read-value "current_context" nil)))))
+      (when (buffer-live-p origin) (kill-buffer origin))
+      (when (buffer-live-p replacement) (kill-buffer replacement)))))
+
 (ert-deftest magent-test-runtime-cancel-submission-leaves-peer-queued ()
   "Submission cancellation removes only the exact queued request."
   (require 'magent-runtime-api)
@@ -15684,6 +16082,48 @@ Without this, every relative tool path resolved against the local Emacs
     (let* ((alist (magent-thread-event-to-alist started-event))
            (item-alist (cdr (assq 'item (cdr (assq 'payload alist))))))
       (should-not (cdr (assq 'output item-alist))))))
+
+(ert-deftest magent-test-thread-replay-accepts-nil-snapshot ()
+  "A nil snapshot replays the whole journal into a fresh thread.
+Malformed non-nil alists still fail closed instead of being read as nil."
+  (require 'magent-ledger)
+  (let* ((thread (magent-thread-create :id "thread-nil-snapshot"))
+         (turn (magent-thread-create-turn thread "hello"))
+         (item (magent-thread-start-item
+                thread (magent-thread-turn-id turn) 'message
+                :role 'assistant
+                :content "working")))
+    (magent-thread-complete-item thread item :content "done")
+    (magent-thread-complete-turn thread (magent-thread-turn-id turn))
+    (let* ((events (mapcar #'magent-thread-event-to-alist
+                           (magent-thread-journal thread)))
+           (loaded (magent-thread-replay nil events))
+           (loaded-turn (car (magent-thread-turns loaded)))
+           (loaded-item (car (magent-thread-turn-items loaded-turn))))
+      (should (magent-thread-p loaded))
+      (dolist (replayed (list loaded (magent-thread-replay
+                                      nil (magent-thread-journal thread))))
+        (should (equal (magent-thread-id replayed) (magent-thread-id thread)))
+        (should (equal (magent-thread-session-id replayed)
+                       (magent-thread-session-id thread)))
+        (should (equal (magent-thread-turn-thread-id
+                        (car (magent-thread-turns replayed)))
+                       (magent-thread-id thread)))
+        (should (= (magent-thread-created-at replayed)
+                   (magent-thread-event-created-at (car (magent-thread-journal thread)))))
+        (should (<= (magent-thread-created-at replayed)
+                    (magent-thread-updated-at replayed))))
+      (should (= (length (magent-thread-turns loaded)) 1))
+      (should (eq (magent-thread-turn-status loaded-turn) 'completed))
+      (should (eq (magent-thread-item-status loaded-item) 'completed))
+      (should (equal (magent-thread-item-content loaded-item) "done"))
+      (should (equal (magent-thread-last-event-seq loaded)
+                     (magent-thread-last-event-seq thread)))
+      ;; An empty event sequence still yields a usable empty thread.
+      (should (magent-thread-p (magent-thread-replay nil nil)))
+      (should-not (magent-thread-turns (magent-thread-replay nil nil))))
+    ;; A malformed snapshot alist is still rejected, not treated as nil.
+    (should-error (magent-thread-replay '((id . "only-id")) nil))))
 
 (ert-deftest magent-test-thread-ledger-replays-journal-from-snapshot ()
   "Test snapshot plus journal replay materializes latest state."
@@ -19433,7 +19873,7 @@ A fresh session from disk still replaces the installed session as before."
   "Runtime structs expose the current request and submission contract."
   (require 'magent-agent-loop)
   (should (= (length (magent-lifecycle-events-context-create)) 6))
-  (should (= (length (magent-request-context-create)) 36))
+  (should (= (length (magent-request-context-create)) 37))
   (should (= (length (magent-agent-loop-create)) 23))
   (should (= (length (magent-runtime-submission-create)) 13)))
 
@@ -19449,6 +19889,84 @@ A fresh session from disk still replaces the installed session as before."
     (when done (insert "data: [DONE]\n\n"))
     (goto-char (point-min))
     (gptel-curl--parse-stream backend info)))
+
+(ert-deftest magent-test-gptel-stream-checks-history-only-before-send ()
+  "Text chunks normalize pending calls without walking prior messages."
+  (require 'magent-sampling-gptel)
+  (let* ((call (list :name 'read_file :args nil))
+         (function (list :name 'read_file :arguments '(:path "a")))
+         (message (list :role "assistant"
+                        :tool_calls (vector (list :function function))))
+         (info (list :magent-managed t :tool-use (list call)
+                     :data (list :messages (vector message))))
+         (fsm (gptel-make-fsm :info info)))
+    (dotimes (_ 100)
+      (magent-sampling-gptel--sanitize-after-parse-stream-a #'ignore nil info))
+    (should (equal (plist-get call :name) "read_file"))
+    (should (eq (plist-get function :name) 'read_file))
+    (cl-letf (((symbol-function 'gptel--handle-wait)
+               (lambda (_)
+                 (should (equal (plist-get function :name) "read_file"))
+                 (should (stringp (plist-get function :arguments))))))
+      (magent-sampling-gptel--handle-wait nil fsm))))
+
+(ert-deftest magent-test-gptel-curl-writes-only-the-current-encoded-payload ()
+  "Chunk large writes byte-for-byte and always remove the temporary advice."
+  (require 'magent-sampling-gptel)
+  (let* ((info (list :stream t))
+         (fsm (gptel-make-fsm :info info))
+         (large (make-string 30001 ?字))
+         (other (copy-sequence large))
+         (small (make-string 100 ?x))
+         (builder (lambda (_info payload) payload))
+         pieces fail
+         (sender (lambda (_process data)
+                   (when (and fail (not (memq data (list small other))))
+                     (error "Simulated send failure"))
+                   (push data pieces))))
+    (cl-letf (((symbol-function 'gptel-curl--get-config) builder)
+              ((symbol-function 'process-send-string) sender)
+              ((symbol-function 'accept-process-output) #'ignore)
+              ((symbol-function 'gptel--handle-wait)
+               (lambda (_fsm)
+                 (process-send-string nil (gptel-curl--get-config info small))
+                 (should (equal pieces (list small)))
+                 (setq pieces nil)
+                 (let ((data (gptel-curl--get-config info large)))
+                   (process-send-string nil other)
+                   (should (equal pieces (list other)))
+                   (setq pieces nil)
+                   (process-send-string nil data)))))
+      (dolist (payload (list large (encode-coding-string large 'utf-8-unix)))
+        (setq large payload other (copy-sequence payload) pieces nil)
+        (magent-sampling-gptel--send-curl-request fsm)
+        (should (> (length pieces) 1))
+        (should (cl-every (lambda (part) (<= (string-bytes part) 16384)) pieces))
+        (should (equal (apply #'concat (nreverse pieces)) large)))
+      (should (eq (symbol-function 'process-send-string) sender))
+      (should (eq (symbol-function 'gptel-curl--get-config) builder))
+      (setq pieces nil fail t)
+      (should-error (magent-sampling-gptel--send-curl-request fsm))
+      (should (eq (symbol-function 'process-send-string) sender))
+      (should (eq (symbol-function 'gptel-curl--get-config) builder)))))
+
+(defvar json-pretty-print-max-secs)
+
+(ert-deftest magent-test-gptel-wait-skips-log-diff-only-during-send ()
+  "Magent keeps gptel logging enabled without diffing the full request."
+  (require 'magent-sampling-gptel)
+  (let ((json-pretty-print-max-secs 2.0)
+        (gptel-log-level 'info)
+        (state (magent-sampling-gptel--make-state))
+        (fsm (gptel-make-fsm :info (list :stream nil))))
+    (cl-letf (((symbol-function 'gptel--handle-wait)
+               (lambda (current)
+                 (should (eq current fsm))
+                 (should (eq gptel-log-level 'info))
+                 (should (zerop json-pretty-print-max-secs))
+                 'sent)))
+      (should (eq (magent-sampling-gptel--handle-wait state fsm) 'sent)))
+    (should (= json-pretty-print-max-secs 2.0))))
 
 (ert-deftest magent-test-chat-stream-preserves-pre-tool-text-in-native-message ()
   "Visible Chat text before a tool call remains in native continuation."

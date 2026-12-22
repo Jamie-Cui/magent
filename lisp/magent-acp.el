@@ -1481,8 +1481,10 @@ projection agrees."
          ('refusal "refusal")
          (_ nil))))))
 
-(defun magent-acp--handle-request (client request on-success on-failure)
-  "Handle ACP REQUEST from CLIENT."
+(defun magent-acp--handle-request
+    (client request on-success on-failure &optional request-buffer)
+  "Handle ACP REQUEST from CLIENT with ON-SUCCESS and ON-FAILURE callbacks.
+Prefer a live REQUEST-BUFFER to the client's context buffer."
   (condition-case err
       (let* ((method (map-elt request :method))
              (params (or (map-elt request :params) nil)))
@@ -1603,10 +1605,15 @@ projection agrees."
                         (magent-acp--skill-command
                          instruction-text runtime-session)))
                   (resources (plist-get input :resource-blocks))
+                  (origin (magent-acp--callback-buffer client request-buffer))
                   (context
                    (append (plist-get input :context)
                            (when-let* ((cwd (magent-acp--binding-cwd binding)))
                              (list :working-directory cwd))
+                           ;; Actions may suspend before submitting a Step.
+                           ;; Keep the buffer itself on the invocation.
+                           (when (and origin (not command))
+                             (list :buffer-name (buffer-name origin)))
                            (list :capabilities-enabled
                                  (and runtime-session
                                       (magent-runtime-session-capabilities-enabled-p
@@ -1617,6 +1624,7 @@ projection agrees."
               (command
                (magent-action-invoke
                 (plist-get command :spec) runtime-session
+                :origin-buffer origin
                 :raw-input instruction-text
                 :argument (plist-get command :argument)
                 :request-context context
@@ -1676,7 +1684,8 @@ active message running forever)."
                  (magent-acp--handle-request
                   client request
                   (magent-acp--wrap-callback client buffer on-success)
-                  (magent-acp--wrap-callback client buffer on-failure)))))
+                  (magent-acp--wrap-callback client buffer on-failure)
+                  buffer))))
 
 (cl-defun magent-acp--notification-sender (&key client notification sync)
   "Handle ACP NOTIFICATION from agent-shell."

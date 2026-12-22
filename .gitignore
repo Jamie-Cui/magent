@@ -31,6 +31,9 @@ docs/_site/
 # Local benchmark credentials
 /benchmark/config.toml
 
+# Local performance reports
+/perf/reports/
+
 # Session files
 .emacs.desktop
 .emacs.desktop.lock

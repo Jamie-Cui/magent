@@ -18,6 +18,10 @@ make compile    # Byte-compile all Elisp files
 make lint       # Validate declarations and package metadata
 make test-unit  # Run ERT unit tests in batch mode
 make test       # Run unit tests plus deterministic live smoke tests
+make perf-quick # Measure Magent internals with small fixtures (perf/reports/)
+make perf       # Measure Magent internals with larger fixtures
+make perf-check # Run perf-quick and exit non-zero on invariant failure
+make perf-test  # Run deterministic tests for the perf harness itself
 make coverage   # Run ERT under testcover and write coverage/testcover-summary.tsv
 make clean      # Remove build files and Harbor benchmark containers/networks
 make purge      # Also remove benchmark Docker images and Harbor task cache

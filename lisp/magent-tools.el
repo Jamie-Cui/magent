@@ -33,6 +33,19 @@
 (require 'magent-session)
 (require 'magent-web-page)
 
+;; Optional sandbox dependencies are loaded only when explicitly selected.
+(declare-function futur-elisp-sandbox-funcall "ext:futur-elisp"
+                  (initial-context func &rest args))
+(declare-function futur-hypershell-active-p "ext:futur-hypershell" (context))
+(declare-function futur-bind "ext:futur" (futur fun &optional error-fun))
+(declare-function futur-abort "ext:futur" (futur reason))
+(defvar futur-hypershell-workspace)
+(defvar futur-hypershell-source)
+(defvar futur-hypershell-profile)
+(defvar futur-hypershell-timeout-ms)
+(defvar futur-hypershell-contexts)
+(defvar futur-hypershell-session)
+
 (declare-function magent-agent-run-turn "magent-agent")
 (declare-function magent-codex-run-turn "magent-codex")
 (declare-function magent-agent-loop-abort "magent-agent-loop")
@@ -95,10 +108,11 @@ whole so a subsequent line-based request always makes progress.")
     magent-request-timeout)
    (t magent-tools--agent-wait-fallback-timeout)))
 
-(defun magent-tools--origin-buffer-name ()
-  "Return the request origin buffer name for the current tool call."
-  (and magent-tools--request-context
-       (magent-request-context-origin-buffer-name magent-tools--request-context)))
+(defun magent-tools--origin-buffer ()
+  "Return the captured request buffer, or nil if it is unavailable."
+  (when-let* ((request magent-tools--request-context)
+              (buffer (magent-request-context-origin-buffer request)))
+    (and (buffer-live-p buffer) buffer)))
 
 (defun magent-tools--working-directory (&optional context)
   "Return the execution directory for CONTEXT or the current tool request.
@@ -974,8 +988,136 @@ Require EXPECTED-REVISION to match before editing and report via CALLBACK."
     (when found
       (car (read-from-string (substring output found))))))
 
+(defconst magent-tools--futur-eval-worker
+  '(lambda (source)
+     (require 'subr-x)
+     (let* ((debug-on-error nil) (debug-on-quit nil) (debug-on-signal nil)
+            (print-circle t) (print-level 20) (print-length 1000)
+            (parsed (read-from-string source)))
+       (unless (string-blank-p (substring source (cdr parsed)))
+         (error "emacs_eval accepts exactly one Lisp form"))
+       (prin1-to-string (eval (car parsed) t))))
+  "Child-only function that returns printed Elisp as plain text.
+The host passes the original source as data and never reads the reply
+as Lisp, including for symbols, dotted pairs and other non-JSON values.")
+
+(defun magent-tools--emacs-eval-start-future (sexp directory timeout)
+  "Submit SEXP to a fresh sandbox in DIRECTORY with TIMEOUT in seconds."
+  (unless (and (stringp directory) (file-name-absolute-p directory)
+               (not (string-prefix-p "~" directory)) (not (file-remote-p directory))
+               (file-directory-p directory))
+    (error "Hypershell requires a local, absolute working directory"))
+  ;; A global session can inherit the user's home as its working directory.
+  ;; Never grant a project policy that whole tree, even through a symlink.
+  (let ((home (expand-file-name "~")))
+    (when (or (file-equal-p home directory) (file-in-directory-p home directory))
+      (error "Choose a workspace narrower than the home directory")))
+  (unless (and (require 'futur-hypershell nil t)
+               (fboundp 'futur-hypershell-active-p))
+    (error "Install a compatible futur-hypershell adapter"))
+  (let* ((policy magent-emacs-eval-hypershell-policy-file)
+         (futur-hypershell-source
+          (if (null policy)
+              futur-hypershell-source
+            (unless (and (stringp policy) (file-name-absolute-p policy)
+                         (not (string-prefix-p "~" policy))
+                         (not (file-remote-p policy)) (file-regular-p policy))
+              (error "Expected a local, absolute Hypershell policy file"))
+            (with-temp-buffer
+              (let ((coding-system-for-read 'utf-8-unix))
+                (insert-file-contents policy))
+              (buffer-string))))
+         (futur-hypershell-profile (unless policy futur-hypershell-profile))
+         (futur-hypershell-contexts '(magent))
+         (futur-hypershell-session nil)
+         (futur-hypershell-workspace directory)
+         (futur-hypershell-timeout-ms (ceiling (* 1000 timeout))))
+    (unless (futur-hypershell-active-p 'magent)
+      (error "Enable futur-hypershell-mode before using this backend"))
+    (futur-elisp-sandbox-funcall 'magent magent-tools--futur-eval-worker
+                                (substring-no-properties sexp))))
+
+(defun magent-tools--emacs-eval-failure (failure metadata)
+  "Convert a Futur FAILURE to a tool result with METADATA.
+Keep the exit status but omit raw SDK responses and diagnostic streams."
+  (let* ((details (and (eq (car-safe failure) 'futur-hypershell-error)
+                       (nth 2 failure)))
+         (code (plist-get details :exit-code))
+         (kind (plist-get (plist-get details :reason) :kind)))
+    (if (equal kind "timeout")
+        (magent-tools--failed "Error: Evaluation timed out" code
+                              (append '(:timeout t) metadata))
+      (magent-tools--failed
+       (format "Error: Sandboxed evaluation failed: %s"
+               (if (stringp (cadr failure)) (cadr failure) (car failure)))
+       (and (integerp code) code) metadata))))
+
+(defun magent-tools--emacs-eval-futur (callback sexp timeout)
+  "Evaluate SEXP through Futur, delivering a tool result to CALLBACK.
+TIMEOUT is in seconds.  Futur continuations may run on a worker thread,
+so queue completion on the Emacs event loop and check cancellation there."
+  (let ((metadata '(:execution "child-process" :backend "futur-hypershell"))
+        future timer finished)
+    (cl-labels
+        ((stop ()
+           (unless finished
+             (setq finished t)
+             (when timer (cancel-timer timer))
+             (when future
+               (with-demoted-errors "Magent future cancellation failed: %S"
+                 (futur-abort future "Magent evaluation stopped")))))
+         (timed-out ()
+           (unless finished
+             (stop)
+             (funcall callback
+                      (magent-tools--failed "Error: Evaluation timed out"
+                                            nil (append '(:timeout t) metadata)))))
+         (deliver (value failure)
+           (unless finished
+             (setq finished t)
+             (when timer (cancel-timer timer))
+             (funcall callback
+                      (cond
+                       (failure
+                        (magent-tools--emacs-eval-failure failure metadata))
+                       ((stringp value) (magent-tools--completed value 0 metadata))
+                       (t (magent-tools--failed "Error: Invalid sandbox reply"
+                                                nil metadata))))))
+         (enqueue (value failure)
+           (run-at-time 0 nil #'deliver value failure)
+           nil))
+      (condition-case err
+          (progn
+            (setq future (magent-tools--emacs-eval-start-future
+                          sexp (magent-tools--working-directory) timeout)
+                  timer (run-at-time timeout nil #'timed-out))
+            (futur-bind future (lambda (value) (enqueue value nil))
+                        (lambda (failure) (enqueue nil failure)))
+            (magent-tools--register-cancel-cleanup #'stop))
+        (error
+         (stop)
+         (funcall callback
+                  (magent-tools--failed
+                   (format "Error starting sandboxed Emacs: %s"
+                           (error-message-string err))
+                   nil metadata)))))))
+
 (defun magent-tools--emacs-eval (callback sexp &optional timeout)
-  "Evaluate one SEXP in a fresh `emacs -Q --batch' child process."
+  "Evaluate one SEXP in a fresh child with TIMEOUT seconds and CALLBACK."
+  (setq timeout (or timeout magent-emacs-eval-timeout))
+  (cond
+   ((not (and (stringp sexp) (not (string-blank-p sexp))))
+    (magent-tools--fail callback "Invalid input: sexp must be a non-blank string"))
+   ((not (and (numberp timeout) (> timeout 0)))
+    (magent-tools--fail callback "Invalid input: timeout must be a positive number"))
+   ((eq magent-emacs-eval-backend 'child-process)
+    (magent-tools--emacs-eval-child callback sexp timeout))
+   ((eq magent-emacs-eval-backend 'futur-hypershell)
+    (magent-tools--emacs-eval-futur callback sexp timeout))
+   (t (magent-tools--fail callback "Invalid emacs_eval backend"))))
+
+(defun magent-tools--emacs-eval-child (callback sexp timeout)
+  "Run SEXP in a local child, with TIMEOUT seconds and CALLBACK."
   (let ((input-file nil)
         (buffer nil)
         (process nil)
@@ -1001,11 +1143,6 @@ Require EXPECTED-REVISION to match before editing and report via CALLBACK."
                (funcall callback result)))))
       (condition-case err
           (progn
-            (unless (and (stringp sexp) (not (string-blank-p sexp)))
-              (error "Invalid input: sexp must be a non-blank string"))
-            (setq timeout (or timeout magent-emacs-eval-timeout))
-            (unless (and (numberp timeout) (> timeout 0))
-              (error "Invalid input: timeout must be a positive number"))
             (setq input-file (make-temp-file "magent-eval-" nil ".el"))
             (with-temp-file input-file
               (let ((coding-system-for-write 'utf-8-unix))
@@ -1087,8 +1224,8 @@ Require EXPECTED-REVISION to match before editing and report via CALLBACK."
 (defun magent-tools--emacs-eval-live (callback sexp &optional timeout)
   "Evaluate SEXP in the live Emacs with optional TIMEOUT in seconds.
 CALLBACK is called with the result as a readable string, or an error message.
-Evaluation runs in the user's context buffer when known
-\(see `magent-tools--request-context'), falling back to current buffer."
+Use the captured request buffer, failing if it is unavailable.
+Direct calls outside a request use the calling buffer."
   (let ((debug-on-error nil)
         (debug-on-quit nil)
         (debug-on-signal nil))
@@ -1103,12 +1240,16 @@ Evaluation runs in the user's context buffer when known
              (completed nil)
              timer
              worker
-             ;; Capture user's buffer at invocation time so the deferred
-             ;; evaluator runs in the right context, not the magent output buffer.
-             (ctx-buffer (when-let* ((buffer-name (magent-tools--origin-buffer-name)))
-                           (get-buffer buffer-name))))
+             (ctx-buffer (if magent-tools--request-context
+                             (magent-tools--origin-buffer)
+                           (current-buffer))))
         (cl-labels
-            ((finish (result)
+            ((evaluate ()
+               (unless (buffer-live-p ctx-buffer)
+                 (error "Request origin buffer is unavailable"))
+               (with-current-buffer ctx-buffer
+                 (eval form t)))
+             (finish (result)
                (unless completed
                  (setq completed t)
                  (when timer
@@ -1131,11 +1272,7 @@ Evaluation runs in the user's context buffer when known
                              (debug-on-quit nil)
                              (debug-on-signal nil))
                          (condition-case worker-err
-                             (let ((result
-                                    (if (and ctx-buffer (buffer-live-p ctx-buffer))
-                                        (with-current-buffer ctx-buffer
-                                          (eval form t))
-                                      (eval form t))))
+                             (let ((result (evaluate)))
                                (run-at-time 0 nil
                                             (lambda ()
                                               (finish
@@ -1167,11 +1304,7 @@ Evaluation runs in the user's context buffer when known
                              (debug-on-quit nil)
                              (debug-on-signal nil))
                          (condition-case sync-err
-                             (let ((result
-                                    (if (and ctx-buffer (buffer-live-p ctx-buffer))
-                                        (with-current-buffer ctx-buffer
-                                          (eval form t))
-                                      (eval form t))))
+                             (let ((result (evaluate)))
                                (finish
                                 (magent-tools--completed
                                  (prin1-to-string result))))
@@ -1218,9 +1351,7 @@ Evaluation runs in the user's context buffer when known
            (condition-case nil
                (find-buffer-visiting (magent-tools--resolve-path target))
              (error nil)))
-      (and (null target)
-           (when-let* ((name (magent-tools--origin-buffer-name)))
-             (get-buffer name)))))
+      (and (null target) (magent-tools--origin-buffer))))
 
 (defun magent-tools--emacs-read-symbol-name (value)
   "Return a bounded descriptive name for hook VALUE."
@@ -1980,6 +2111,9 @@ CHILD-SESSION holds the native agent ledger and is nil for Codex."
            :origin-buffer-name (and parent-context
                                     (magent-request-context-origin-buffer-name
                                      parent-context))
+           :origin-buffer (and parent-context
+                               (magent-request-context-origin-buffer
+                                parent-context))
            :origin-context (and parent-context
                                 (magent-request-context-origin-context
                                  parent-context))
@@ -2564,7 +2698,7 @@ See `magent-agent-loop-filter-display-args'.")
 (defvar magent-tools--emacs-eval-tool
   (gptel-make-tool
    :name "emacs_eval"
-   :description "Evaluate one Emacs Lisp expression in a fresh emacs -Q --batch child process. Hangs and crashes are contained to the child, but the code retains the current user's host file, process, and network authority. It cannot access live buffers or the user's loaded Emacs state; use emacs_read for trusted live inspection."
+   :description "Evaluate one Emacs Lisp expression in a fresh emacs -Q --batch child process. The default child inherits host permissions. An optional sandbox backend can restrict files, processes and network access. It cannot access live buffers or the user's loaded Emacs state; use emacs_read for trusted live inspection."
    :args (list '(:name "sexp"
                        :type string
                        :description "Emacs Lisp s-expression to evaluate")

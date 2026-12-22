@@ -585,6 +585,44 @@ be used only deliberately, but it cannot suppress the once-only approval on
 ~emacs_eval~, ~emacs_eval_live~, and ~save_file_buffer~. It also cannot re-enable a globally
 disabled tool or add a tool omitted from an Action's exact ~:tools~ allowlist.
 
+** Optional Hypershell backend for ~emacs_eval~
+
+The default ~child-process~ backend runs each approved expression in a new
+local Emacs with host permissions. To apply a Hypershell policy instead,
+put Futur 2.1, the Hypershell Elisp SDK and ~futur-hypershell~ 0.3.1 or
+later on ~load-path~ in Emacs 30.1 or later. Configure a trusted absolute
+runtime path and a registered profile in your own init file.
+
+#+begin_src elisp
+(require 'hypershell)
+(require 'futur-hypershell)
+(setq hypershell-program (getenv "HYPERSHELL_PROGRAM")
+      futur-hypershell-profile (getenv "MAGENT_HYPERSHELL_PROFILE")
+      futur-hypershell-source nil
+      magent-emacs-eval-backend 'futur-hypershell)
+(futur-hypershell-mode 1)
+#+end_src
+
+You can also supply reviewed TOML in ~futur-hypershell-source~ with
+~futur-hypershell-profile~ set to nil. To keep Magent's permissions separate,
+set ~magent-emacs-eval-hypershell-policy-file~ to a trusted local absolute
+TOML path. This file is read on each request and takes precedence over both
+Futur settings for that call only. The policy must let Emacs read its
+executable, runtime libraries, dump and required Lisp files. Choose a
+read-only workspace and explicit network restrictions if the task needs
+them. The request's local working directory supplies the workspace.
+Magent refuses a remote working directory, the user's home directory
+and its ancestors. A missing policy or disabled routing also fails the call
+without retrying on the local backend.
+
+Magent submits the original source as data via ~futur-elisp-sandbox-funcall~
+with the ~magent~ context and no reusable session. Each call needs fresh
+approval and runs in a new child even if another caller uses a persistent
+Futur session. Only the child reads the expression. The tool receives
+printed text. This setting leaves ~emacs_eval_live~, ~emacs_read~, Bash
+and file tools unchanged. To restore the default, set
+~magent-emacs-eval-backend~ to ~'child-process~.
+
 ** Web search and source reading
 
 Web tools work independently of the gptel backend/model. No OpenAI Responses

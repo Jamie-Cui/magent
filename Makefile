@@ -1,6 +1,6 @@
 EMACS ?= emacs
 EMACSCLIENT ?= emacsclient
-EMACS_BATCH = $(EMACS) -Q --batch
+EMACS_BATCH = $(EMACS) -Q --batch --eval "(setq load-prefer-newer t)"
 UV ?= uv
 DOCKER ?= docker
 COVERAGE_DIR ?= coverage
@@ -54,7 +54,8 @@ SRCS = $(shell sed -e '/^[[:space:]]*\#/d' -e '/^[[:space:]]*$$/d' "$(SOURCE_MAN
 COMPILED = $(SRCS:.el=.elc)
 
 .PHONY: all compile lint check-declare package-lint deps-check clean purge test test-unit test-benchmark test-live test-live-smoke coverage help \
-	benchmark benchmark-prepare benchmark-run benchmark-test
+	benchmark benchmark-prepare benchmark-run benchmark-test \
+	perf perf-quick perf-check perf-test
 
 all: compile
 
@@ -85,6 +86,12 @@ help:
 	@echo "  benchmark-prepare - Test and prepare without running the benchmark"
 	@echo "  benchmark-run     - Run an already prepared benchmark"
 	@echo "  benchmark-test    - Run all deterministic benchmark tests"
+	@echo ""
+	@echo "Performance targets:"
+	@echo "  perf       - Measure Magent internals with larger fixtures"
+	@echo "  perf-quick - Measure Magent internals with small fixtures"
+	@echo "  perf-check - Run perf-quick and exit non-zero on invariant failure"
+	@echo "  perf-test  - Run deterministic tests for the performance harness"
 
 compile: $(COMPILED)
 	@echo "Compilation complete: $(words $(COMPILED)) files"
@@ -129,12 +136,37 @@ test-unit:
 		-l test/magent-test.el \
 		-l test/magent-action-mode-line-test.el \
 		-l test/magent-action-context-test.el \
+		-l perf/tests/perf-test.el \
 		-f ert-run-tests-batch-and-exit
 
 test-benchmark:
 	@echo "Running benchmark adapter tests..."
 	@$(EMACS_BATCH) $(LOADPATH) \
 		-l benchmark/tests/runner-test.el \
+		-f ert-run-tests-batch-and-exit
+
+perf:
+	@echo "Measuring Magent internals (scale=full)..."
+	@$(EMACS_BATCH) $(LOADPATH) \
+		-l perf/runner.el \
+		--eval "(magent-perf-run-batch 'full nil)"
+
+perf-quick:
+	@echo "Measuring Magent internals (scale=quick)..."
+	@$(EMACS_BATCH) $(LOADPATH) \
+		-l perf/runner.el \
+		--eval "(magent-perf-run-batch 'quick nil)"
+
+perf-check:
+	@echo "Checking performance invariants (scale=quick)..."
+	@$(EMACS_BATCH) $(LOADPATH) \
+		-l perf/runner.el \
+		--eval "(magent-perf-run-batch 'quick t)"
+
+perf-test:
+	@echo "Running performance harness tests..."
+	@$(EMACS_BATCH) $(LOADPATH) \
+		-l perf/tests/perf-test.el \
 		-f ert-run-tests-batch-and-exit
 
 benchmark:

@@ -122,7 +122,11 @@ wins; when all functions return nil, scope is derived from
   event-context
   audit-context
   abort-controller
-  edit-target)
+  edit-target
+  ;; Resolve names once, before queueing.  A killed buffer must never be
+  ;; replaced by an unrelated buffer that later acquires its name.
+  (origin-buffer (and (stringp origin-buffer-name)
+                      (get-buffer origin-buffer-name))))
 
 (defun magent-request-context--copy-audit-snapshot (snapshot)
   "Return an independent scalar copy of audit SNAPSHOT."
