@@ -85,7 +85,7 @@ wins; when all functions return nil, scope is derived from
   end)
 
 (cl-defstruct (magent-request-context
-               (:constructor magent-request-context-create)
+               (:constructor magent-request-context--create)
                (:copier nil))
   "Request-scoped runtime state for one Magent execution."
   id
@@ -123,10 +123,18 @@ wins; when all functions return nil, scope is derived from
   audit-context
   abort-controller
   edit-target
-  ;; Resolve names once, before queueing.  A killed buffer must never be
-  ;; replaced by an unrelated buffer that later acquires its name.
-  (origin-buffer (and (stringp origin-buffer-name)
-                      (get-buffer origin-buffer-name))))
+  origin-buffer)
+
+(defun magent-request-context-create (&rest args)
+  "Create a request context from keyword ARGS.
+Resolve `:origin-buffer-name' once, before queueing.  An explicit
+`:origin-buffer', even nil, preserves the parent request's choice."
+  ;; On Emacs 29 and 30 a struct slot default cannot refer to another slot.
+  (let* ((context (apply #'magent-request-context--create args))
+         (name (magent-request-context-origin-buffer-name context)))
+    (when (and (stringp name) (not (plist-member args :origin-buffer)))
+      (setf (magent-request-context-origin-buffer context) (get-buffer name)))
+    context))
 
 (defun magent-request-context--copy-audit-snapshot (snapshot)
   "Return an independent scalar copy of audit SNAPSHOT."

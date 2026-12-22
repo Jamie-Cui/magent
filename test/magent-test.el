@@ -15185,6 +15185,19 @@ Without this, every relative tool path resolved against the local Emacs
                  "review")))
       (should (eq (magent-session-agent session) selected-agent)))))
 
+(ert-deftest magent-test-request-context-resolves-only-omitted-origin-buffer ()
+  "A child that inherits a missing buffer must not acquire a new target."
+  (require 'magent-runtime)
+  (with-temp-buffer
+    (let* ((name (buffer-name))
+           (named (magent-request-context-create :origin-buffer-name name))
+           (child (magent-request-context-create :origin-buffer-name name
+                                                 :origin-buffer nil)))
+      (should-not (magent-request-context-origin-buffer
+                   (magent-request-context-create)))
+      (should (eq (magent-request-context-origin-buffer named) (current-buffer)))
+      (should-not (magent-request-context-origin-buffer child)))))
+
 (ert-deftest magent-test-runtime-submit-records-origin-buffer-name ()
   "Submission context buffer becomes the frozen request origin buffer."
   (require 'magent-runtime-api)
