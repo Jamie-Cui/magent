@@ -887,16 +887,20 @@ and is repaired when a caller replaced the journal behind our back."
 
 (defun magent-thread-replay (snapshot events)
   "Return a thread by applying EVENTS after SNAPSHOT.
-SNAPSHOT may be nil, a `magent-thread', or a snapshot alist."
+SNAPSHOT may be nil, a `magent-thread', or a snapshot alist.  Without
+a snapshot, use the first event's thread id and creation time.  An
+empty journal without a snapshot yields a fresh thread."
   (let ((thread (cond
                  ((magent-thread-p snapshot) snapshot)
-                 ((listp snapshot)
-                  (magent-thread-snapshot-from-alist snapshot))
-                 (t (magent-thread-create)))))
-    (dolist (event events thread)
+                 (snapshot (magent-thread-snapshot-from-alist snapshot)))))
+    (dolist (event events (or thread (magent-thread-create)))
       (let ((event (if (magent-thread-event-p event)
                        event
                      (magent-thread-event-from-alist event))))
+        (unless thread
+          (setq thread (magent-thread-create
+                        :id (magent-thread-event-thread-id event)
+                        :created-at (magent-thread-event-created-at event))))
         (let ((already-applied (<= (or (magent-thread-event-seq event) 0)
                                    (or (magent-thread-last-event-seq thread) 0))))
           (magent-thread--journal-append thread event)

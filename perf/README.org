@@ -1,0 +1,120 @@
+#+title: Magent performance suites
+#+options: toc:nil num:nil
+
+Local, deterministic performance measurement for Magent internals.
+
+* Not the coding-agent benchmark
+
+=benchmark/= runs Harbor (SWE-bench Verified, Terminal-Bench 2.1) in Docker
+with real providers.  It measures task success, tokens, and cost, needs an
+API key, and costs money.
+
+=perf/= times Magent's own Elisp code paths in a plain batch Emacs.  It needs
+no network, Docker, provider key, or model call, and runs in a few seconds.
+
+* Running
+
+#+begin_src sh
+make perf-quick   # small fixtures, about two seconds
+make perf         # larger fixtures, about four seconds
+make perf-check   # perf-quick; exits non-zero when an invariant fails
+make perf-test    # deterministic tests for the harness itself
+#+end_src
+
+From the repository root.  Targets use the same dependency auto-detection as
+the rest of the Makefile, so override e.g. =GPTEL_DIR= the same way.
+
+Reports are written to =perf/reports/=.  That directory is ignored by Git.
+Each run writes =perf-YYYYMMDDTHHMMSS.json= with every sample statistic, the
+measured environment, and the invariants, and refreshes =latest.tsv= for quick
+diffing.
+
+* What is measured
+
+| Suite     | Case                    | What it times                                                       |
+|-----------+-------------------------+---------------------------------------------------------------------|
+| =ledger=  | =append-event=          | One journal event append, against 1k/10k/100k journal events       |
+| =ledger=  | =content-append=        | One streamed chunk appended to a message body of 16 KiB to 1 MiB   |
+| =ledger=  | =content-append-lookup= | One streamed chunk append against 10/100/400 conversation turns     |
+| =ledger=  | =snapshot-roundtrip=    | =magent-thread-snapshot-to-alist= then =…-from-alist=              |
+| =ledger=  | =journal-replay=        | =magent-thread-replay= of a full journal from a nil snapshot     |
+| =session= | =initial-save=          | First save of a conversation: header, log, and snapshot            |
+| =session= | =stream-save=           | Save after appending one chunk, at 1/4/8 MiB of conversation        |
+| =session= | =snapshot-save=         | Save with =magent-session-log-max-events= 1, so every save compacts |
+| =session= | =load=                  | =magent-session-read-file= of a saved conversation                 |
+
+Session sizes count message content only. Each turn has a 16 KiB user
+message and a 16 KiB assistant message. The stream check reloads the
+session before forced compaction, outside the timed interval.
+
+The two =ledger= scaling cases exist because =magent-thread--find-item= walks
+turns and their items; the lookup row makes that cost visible before a long
+conversation does.
+
+* Reading the numbers
+
+The reported value is the median of five samples; =p95= is the slowest sample
+for five samples.  =GC%= is the share of sample wall time inside garbage
+collection; it should read 0.0 (see below).
+
+Absolute values depend on the machine and are informative only.  The
+invariants are what a regression turns red:
+
+- journal append is independent of journal size (ratio of largest to smallest
+  case stays under 3x)
+- incremental save is independent of conversation size (ratio under 2.5x)
+- snapshot round-trip preserves turns, items, and event sequence
+- journal replay preserves the thread ID, first event time, turn count, and event sequence
+- before compaction, the event log restores the final message and event sequence
+- every saved conversation reloads with the same turn and item counts
+
+A suite that signals an error becomes a failed invariant instead of a silent
+gap in the table.
+
+* Measurement method
+
+- Every suite runs in =emacs -Q --batch=, one process per =make= invocation.
+- Samples use =benchmark-run= from =benchmark.el=; the per-sample value is
+  the run divided by its iteration count.
+- Garbage collection is deferred inside a sample: =gc-cons-threshold= is
+  raised to at least 128 MiB while timing and a full =garbage-collect= runs
+  before each sample.  Without that, micro-benchmark rows were dominated by
+  GC scheduling (a 16 KiB chunk append looked slower than a 256 KiB one).
+  A nonzero =GC%= means a sample allocated past the deferred threshold.
+- =magent-perf-elapse= exists for measurements that cannot be repeated on
+  one fixture, such as the first save of a session.
+- The Makefile passes =load-prefer-newer t= for every batch target, so a
+  stale =.elc= never silently substitutes for a changed source file.
+
+* Known limits
+
+- Fixtures are synthetic: deterministic strings, not real transcripts.
+- No real provider, network, or Docker.  Loop-level end-to-end timing with a
+  stubbed transport, PID/CPU accounting, and CI thresholds are deliberately
+  left for later.
+- =make perf-check= is not wired into GitHub Actions yet; run it locally or
+  from a future CI job before treating a change as a regression.
+
+* Adding a suite
+
+A suite is a function of the scale symbol (=quick= or =full=) that returns a
+plist of =:rows= and =:invariants=, registered by name:
+
+#+begin_src elisp
+(defun magent-perf-example-suite (scale)
+  (let ((stats (magent-perf-measure
+                (lambda () (some-magent-function))
+                :iterations 20)))
+    (list :rows (list (magent-perf-row "case" "metric" stats
+                                       :unit "us" :detail "fixture note"))
+          :invariants
+          (list (magent-perf-ratio-invariant
+                 "cost does not grow with input"
+                 (plist-get big :median) (plist-get small :median) 3.0)))))
+
+(magent-perf-register-suite 'example #'magent-perf-example-suite)
+#+end_src
+
+Add the file to =magent-perf--suite-files= in =perf/runner.el=, declare the
+runner functions the suite calls with =declare-function=, and keep it
+network-free and deterministic.

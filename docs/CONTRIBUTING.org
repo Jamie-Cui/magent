@@ -37,6 +37,8 @@ make compile    # Byte-compile all files
 make lint       # Validate declarations and package metadata
 make test-unit  # Run batch ERT unit tests
 make test       # Run unit tests plus deterministic live smoke tests
+make perf-quick # Measure Magent internals with small fixtures
+make perf-check # Run perf-quick and fail on an invariant regression
 make coverage   # Run ERT under built-in testcover
 make clean      # Remove build files and Harbor benchmark containers/networks
 make purge      # Also remove benchmark Docker images and Harbor task cache
@@ -45,6 +47,10 @@ make purge      # Also remove benchmark Docker images and Harbor task cache
 The Makefile auto-detects ELPA dependency directories under
 ~~/.emacs.d/elpa/~. Override variables such as ~GPTEL_DIR~, ~COMPAT_DIR~, or
 ~YAML_DIR~ when testing against nonstandard dependency checkouts.
+
+Local performance suites live under =perf/= and are documented in
+=perf/README.org=.  They are not the Harbor coding-agent benchmark under
+=benchmark/=; see =benchmark/README.md= for that.
 
 * Code Style
 

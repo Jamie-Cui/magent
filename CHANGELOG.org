@@ -14,6 +14,9 @@ intentional tagged release is planned as ~v0.2.0~.
 
 ** Added
 
+- ~emacs_eval~ can use the optional ~futur-hypershell~ backend. Each approved
+  call runs in a fresh child under the configured Hypershell policy.
+
 - Action agent and Answer Steps accept ~:max-tokens~ to set a maximum output
   token count for their provider requests.
 
@@ -225,6 +228,26 @@ intentional tagged release is planned as ~v0.2.0~.
   place on first read; only the schema 7 layout is read afterwards.
 
 ** Fixed
+
+- ~emacs_read~ and ~emacs_eval_live~ retain the original buffer across
+  queued requests and renames. Closing the buffer prevents another buffer
+  with the same name from becoming the target. Slash commands use the
+  frontend's request or client buffer, even during deferred dispatch.
+
+- Replaying a full journal without a snapshot now preserves the thread ID
+  and uses the first event's timestamp as the thread creation time.
+
+- With gptel logging enabled, sending a long conversation after a tool
+  result skips the character comparison in JSON pretty-printing. The
+  formatted request log and the configured log level are preserved.
+
+- Streaming responses check the current tool calls without rescanning
+  prior messages on each chunk. On macOS, Magent sends large gptel curl
+  requests in smaller writes to reduce pauses in the Emacs event loop.
+
+- Tool calls now record audit events immediately and refresh the audit
+  browser once on its next display. Hidden audit buffers no longer rebuild
+  the event list for every permission decision and tool update.
 
 - Streaming session saves coalesce over elapsed time instead of Emacs idle
   time, preventing a full session rewrite for each chunk while waiting for

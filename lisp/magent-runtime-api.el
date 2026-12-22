@@ -57,6 +57,12 @@
   "Return SESSION's stable id."
   (magent-session-get-id session))
 
+(defun magent-runtime-api--origin-buffer-name (context)
+  "Return the origin buffer name recorded in submission CONTEXT.
+The request constructor resolves `:buffer-name' to a buffer once."
+  (let ((name (and (listp context) (plist-get context :buffer-name))))
+    (and (stringp name) (not (string-empty-p name)) name)))
+
 (defun magent-runtime-api--scope-lease-conflict-p (scope session)
   "Return non-nil when an active session other than SESSION uses SCOPE.
 This only protects the interactive current-session selection.  It does not
@@ -969,6 +975,8 @@ EDIT-TARGET carries an explicit edit selection from a trusted caller."
              :turn-id turn-id
              :approval-session session
              :ui-visibility 'none
+             :origin-buffer-name
+             (magent-runtime-api--origin-buffer-name context)
              :origin-context context
              :edit-target (and edit-target (copy-magent-edit-target edit-target))
              :tool-names effective-tools

@@ -484,6 +484,26 @@ cannot be resolved, bash tool calls fail without affecting other Magent tools."
   :type 'integer
   :group 'magent)
 
+(defcustom magent-emacs-eval-backend 'child-process
+  "Execution backend for the isolated emacs_eval tool.
+The default starts a fresh local batch Emacs.  The optional
+`futur-hypershell' backend requires a configured Hypershell policy and
+`futur-hypershell-mode'.  It uses a fresh worker for each approved call
+and fails if the backend is unavailable.  Live evaluation is independent."
+  :type '(choice (const :tag "Local child Emacs" child-process)
+                 (const :tag "Futur with Hypershell" futur-hypershell))
+  :risky t
+  :group 'magent)
+
+(defcustom magent-emacs-eval-hypershell-policy-file nil
+  "Trusted local TOML file used only by the Hypershell emacs_eval backend.
+When non-nil, read this absolute path on each call, overriding both Futur
+policy settings.  Missing or invalid files fail the request.  When nil,
+use the policy configured by the host in futur-hypershell."
+  :type '(choice (const :tag "Use Futur configuration" nil) file)
+  :risky t
+  :group 'magent)
+
 (defcustom magent-emacs-eval-timeout 10
   "Default timeout in seconds for emacs_eval operations."
   :type 'integer

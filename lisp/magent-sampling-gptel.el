@@ -42,6 +42,7 @@
 (defvar gptel-temperature)
 (defvar gptel--known-backends)
 (defvar gptel-proxy)
+(defvar json-pretty-print-max-secs)
 (defvar magent-include-reasoning)
 
 (defconst magent-sampling-gptel-auto-model-id "auto"
@@ -371,22 +372,22 @@ requests, so Magent normalizes this boundary before curl serializes it."
 gptel streams visible content to its callback, but currently records a
 tool-calling assistant message with null content.  Keep the exact streamed
 text in that native message so continuation does not lose the progress text."
-  (let* ((text (concat (magent-sampling-gptel--streamed-text state)
-                       (or chunk-text "")))
-         (data (plist-get info :data))
+  (let* ((data (plist-get info :data))
          (messages (and (listp data) (plist-get data :messages)))
          (message (and (vectorp messages)
                        (> (length messages) 0)
                        (aref messages (1- (length messages))))))
-    (when (and (not (string-blank-p text))
-               (listp message)
+    (when (and (listp message)
                (equal (plist-get message :role) "assistant")
                (vectorp (plist-get message :tool_calls))
                (let ((content (plist-get message :content)))
                  (or (null content)
                      (eq content :null)
                      (and (stringp content) (string-empty-p content)))))
-      (plist-put message :content text))))
+      (let ((text (concat (magent-sampling-gptel--streamed-text state)
+                          (or chunk-text ""))))
+        (unless (string-blank-p text)
+          (plist-put message :content text))))))
 
 (defun magent-sampling-gptel--native-route-key (backend model)
   "Return a non-secret identity for BACKEND's endpoint and MODEL."
@@ -647,7 +648,9 @@ instead of duplicating per-backend payload shapes."
                (car context) (cdr context) info (plist-get event :response))
             (magent-sampling-gptel--native-event (car context) (cdr context) event))))
       (when (magent-sampling-gptel--managed-info-p info)
-        (magent-sampling-gptel--sanitize-info info))
+        ;; Only the live tool calls need normalization on each chunk.
+        ;; WAIT checks the history before serialization, including retries.
+        (magent-sampling-gptel--sanitize-tool-use info))
       result)))
 
 (defun magent-sampling-gptel--curl-provider-error (buffer info)
@@ -1240,14 +1243,59 @@ RETRY-P preserves the current input checkpoint and retry count."
                    :magent-curl-exit-code))
       (plist-put info key nil))))
 
+(defun magent-sampling-gptel--write-curl-payload (payload send process data)
+  "Split only PAYLOAD into pipe-sized writes, passing other DATA to SEND.
+On macOS a full pipe can stall Emacs for tens of milliseconds on each
+retry.  Let PROCESS drain between writes without running unrelated timers."
+  (if (not (eq payload data))
+      (funcall send process data)
+    ;; gptel can return either bytes or text.  Split at character
+    ;; boundaries and allow up to four UTF-8 bytes per character.
+    (let ((size (if (multibyte-string-p data) 4096 16384))
+          (total (length data)))
+      (cl-loop for start from 0 below total by size
+               for end = (min total (+ start size))
+               do (funcall send process (substring data start end))
+               when (< end total)
+               do (accept-process-output process 0.00001 nil 0)))))
+
+(defun magent-sampling-gptel--send-curl-request (fsm)
+  "Bound synchronous writes of the encoded curl request for FSM on macOS.
+gptel still owns the process, coding system, EOF and response handling."
+  (let* ((info (gptel-fsm-info fsm))
+         writer
+         (capture
+          (lambda (build request &rest args)
+            (let ((data (apply build request args)))
+              (when (and (eq request info) (not writer)
+                         (stringp data) (> (string-bytes data) (* 64 1024)))
+                (setq writer (apply-partially
+                              #'magent-sampling-gptel--write-curl-payload data))
+                (advice-add 'process-send-string :around writer))
+              data))))
+    (unwind-protect
+        (progn
+          (advice-add 'gptel-curl--get-config :around capture)
+          (gptel--handle-wait fsm))
+      (when writer (advice-remove 'process-send-string writer))
+      (advice-remove 'gptel-curl--get-config capture))))
+
 (defun magent-sampling-gptel--handle-wait (state fsm)
   "Capture retry input in STATE before gptel sends FSM's request."
   (let ((info (gptel-fsm-info fsm)))
+    (magent-sampling-gptel--sanitize-assistant-tool-calls info)
     (when (and state (plist-get info :stream)
                (magent-sampling-gptel--backend-openai-chat-p (plist-get info :backend))
                (not (gethash :sample-input state)))
       (puthash :sample-input (copy-tree (plist-get info :data) t) state)))
-  (gptel--handle-wait fsm))
+  ;; gptel may pretty-print the entire request in its log on every tool
+  ;; continuation.  That freshly inserted JSON has no positions to preserve.
+  ;; Keep the formatted log, but skip the expensive character-level diff.
+  (let ((json-pretty-print-max-secs 0))
+    (if (and (eq system-type 'darwin) gptel-use-curl
+             (fboundp 'gptel-curl--get-config))
+        (magent-sampling-gptel--send-curl-request fsm)
+      (gptel--handle-wait fsm))))
 
 (defun magent-sampling-gptel--cancel-retry (state)
   "Cancel a pending retry owned by adapter STATE."

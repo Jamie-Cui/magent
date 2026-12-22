@@ -1341,6 +1341,16 @@ REASON may be a string or a `magent-execution-result' for direct invocations."
             (list :prompt prompt :content-blocks default-blocks)))
          (effective-prompt (or (plist-get adapted :prompt) prompt))
          (content-blocks (plist-get adapted :content-blocks))
+         (invocation-context
+          (magent-action-invocation-request-context invocation))
+         (origin-buffer (magent-action-invocation-origin-buffer invocation))
+         (context
+          (append request-context
+                  invocation-context
+                  (when (and (buffer-live-p origin-buffer)
+                             (not (plist-get request-context :buffer-name))
+                             (not (plist-get invocation-context :buffer-name)))
+                    (list :buffer-name (buffer-name origin-buffer)))))
          (terminal-p (eq (magent-action-step-type step) 'answer))
          (metadata
           (append
@@ -1360,9 +1370,7 @@ REASON may be a string or a `magent-execution-result' for direct invocations."
            :effort (magent-action--step-option step :effort)
            :thinking (magent-action--step-option step :thinking)
            :edit-target (magent-action--step-option step :edit-target)
-           :context
-           (append request-context
-                   (magent-action-invocation-request-context invocation))
+           :context context
            :turn-metadata metadata
            :observer
            (and terminal-p
@@ -1704,10 +1712,12 @@ SOURCE-START is the absolute position corresponding to the start of TEXT."
      :submission-adapter submission-adapter)))
 
 (cl-defun magent-action-invoke
-    (action runtime-session &key raw-input argument request-context
+    (action runtime-session &key raw-input argument request-context origin-buffer
              resource-blocks observer approval-provider on-complete
              submission-adapter)
-  "Invoke slash-exposed ACTION for RUNTIME-SESSION."
+  "Invoke slash-exposed ACTION for RUNTIME-SESSION.
+ORIGIN-BUFFER is supplied by the frontend.  A deferred slash request
+without one has no implicit buffer target."
   (let* ((scope (magent-runtime-session-scope runtime-session))
          (_project-actions
           (progn
@@ -1731,7 +1741,7 @@ SOURCE-START is the absolute position corresponding to the start of TEXT."
      (magent-action--make-invocation
       spec
       :control-session runtime-session
-      :origin-buffer (current-buffer)
+      :origin-buffer origin-buffer
       :origin-directory default-directory
       :origin-scope origin-scope
       :parent-session parent-session
